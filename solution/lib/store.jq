@@ -1,0 +1,146 @@
+# store.jq: build, validate and change rules in .claude/nsit/rules.json. jq 1.6+.
+# The functions here return {ok: true, store, rule} or {ok: false, error | similar};
+# the nsit CLI writes the store (through redact) only when ok is true.
+
+def _expiry_types: [
+  "date", "session", "ttl_days", "branch_merged", "branch_deleted", "branch_exists",
+  "pr_merged", "commit_matches", "tag_exists", "version_tag_gte", "version_gte",
+  "changelog_has", "dependency_gte", "file_contains", "file_lacks",
+  "path_exists", "path_missing", "all", "manual"
+];
+
+# Shorthands: "ttl_days:7" -> a date; "feature/x@main" -> into; "2.0.0@package.json" -> file;
+# "react@19.0.0" -> name and version.
+def _normalize_expiry($now):
+  if .type == "ttl_days" then {type: "date", value: ($now + ((.value | tonumber) * 86400) | strftime("%Y-%m-%d"))}
+  elif .type == "all" then .of |= map(_normalize_expiry($now))
+  elif .type == "pr_merged" then .value |= (tostring | ltrimstr("#"))
+  elif .type == "branch_merged" and .into == null and ((.value // "") | test("@")) then
+    (.value | capture("^(?<b>[^@]+)@(?<i>.+)$")) as $m | {type, value: $m.b, into: $m.i}
+  elif (.type | IN("version_gte", "changelog_has")) and .file == null and ((.value // "") | test("@")) then
+    (.value | capture("^(?<v>[^@]+)@(?<f>.+)$")) as $m | {type, value: $m.v, file: $m.f}
+  elif .type == "dependency_gte" and .name == null and ((.value // "") | test(".@.")) then
+    (.value | capture("^(?<n>@?[^@]+)@(?<v>.+)$")) as $m | {type, name: $m.n, value: $m.v}
+  else . end;
+
+def _check_expiry:
+  if (.type | IN(_expiry_types[])) | not then
+    error("unknown expiry type \"\(.type)\". Known types: \(_expiry_types | join(", "))")
+  elif .type == "date" and (((.value // "") | tostring | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")) | not) then
+    error("a date expiry needs YYYY-MM-DD, got \"\(.value)\"")
+  elif .type == "all" then
+    (if (.of | type) != "array" or (.of | length) == 0 then error("an \"all\" expiry needs a non-empty \"of\" list")
+     else .of |= map(_check_expiry) end)
+  elif (.type | IN("file_contains", "file_lacks")) and (.file == null or .pattern == null) then
+    error("\(.type) needs \"file\" and \"pattern\"; give it as JSON, e.g. {\"type\":\"\(.type)\",\"file\":\"config/flags.json\",\"pattern\":\"newCheckout\"}")
+  elif .type == "dependency_gte" and (.name == null or .value == null) then
+    error("dependency_gte needs a package and version, e.g. dependency_gte:react@19.0.0")
+  elif (.type | IN("session", "manual", "all", "file_contains", "file_lacks") | not) and (((.value // "") | tostring | length) == 0) then
+    error("a \(.type) expiry needs a value, e.g. \(.type):...")
+  else . end;
+
+# "type:value" or a JSON object -> a validated expiry condition.
+def parse_expiry($now):
+  (if startswith("{") then (try fromjson catch error("expiry is not valid JSON: \(.)"))
+   else ((capture("^(?<t>[a-z_]+):(?<v>[\\s\\S]*)$") // null) as $m
+         | if $m != null then {type: $m.t, value: $m.v} else {type: .} end) end)
+  | _normalize_expiry($now)
+  | _check_expiry;
+
+def _stopwords: [
+  "the", "and", "for", "with", "not", "don", "dont", "this", "that", "from", "into", "when",
+  "until", "before", "after", "only", "all", "any", "are", "was", "its", "our", "you", "your",
+  "must", "should", "always", "never", "make", "sure", "use", "using", "instead", "please"
+];
+
+def _words: ascii_downcase | [scan("[a-z0-9]+")] | map(select(length >= 3 and (IN(_stopwords[]) | not))) | unique;
+
+# Share of distinct words two texts have in common (0..1).
+def similarity($a; $b):
+  ($a | _words) as $x | ($b | _words) as $y
+  | ([$x[] | select(IN($y[]))] | length) as $common
+  | (($x + $y) | unique | length) as $all
+  | if $all == 0 then 0 else $common / $all end;
+
+# Active rules that look like the same rule, or its opposite ("always X" vs "never X").
+def similar_rules($text):
+  [ .rules[] | select(.status == "active")
+    | {id, text, score: similarity(.text; $text)} | select(.score >= 0.5) ]
+  | sort_by(-.score);
+
+def _check_args($a):
+  if (($a.text // "") | test("^\\s*$")) then error("a rule needs text: nsit add --text \"...\"")
+  elif ($a.kind // "instruction") | IN("instruction", "prohibition", "fact") | not then
+    error("--kind must be instruction, prohibition or fact")
+  elif ($a.mode // "escalate") | IN("remind", "escalate", "block") | not then
+    error("--mode must be remind, escalate or block")
+  elif any($a.guessed[]; IN("reason", "expires") | not) then
+    error("--guessed takes reason or expires")
+  else
+    reduce $a.block_commands[] as $p (null;
+      (try ("" | test($p)) catch error("--block-command is not a valid regex: \($p)")) | null)
+    | $a
+  end;
+
+def _enforce($a):
+  if (($a.block_commands | length) + ($a.block_paths | length)) == 0 then null
+  else {
+    tools: ((if ($a.block_commands | length) > 0 then ["Bash"] else [] end)
+            + (if ($a.block_paths | length) > 0 then ["Bash", "Edit", "MultiEdit", "NotebookEdit", "Write"] else [] end)
+            | unique),
+    path_globs: $a.block_paths,
+    command_patterns: $a.block_commands,
+    mode: ($a.mode // "escalate"),
+    alternative: $a.alternative
+  } end;
+
+def new_rule($a; $id; $now_iso; $now):
+  {
+    id: $id,
+    text: ($a.text | sub("^\\s+"; "") | sub("\\s+$"; "")),
+    kind: ($a.kind // (if (($a.block_commands | length) + ($a.block_paths | length)) > 0 then "prohibition" else "instruction" end)),
+    scope: {paths: $a.paths, tasks: $a.tasks, commands: $a.commands},
+    enforce: _enforce($a),
+    reason: $a.reason,
+    author: $a.author,
+    created: $now_iso,
+    source: {type: ($a.source // "prompt"), quote: $a.quote},
+    expires: [$a.expires[] | parse_expiry($now)],
+    anchors: $a.anchors,
+    status: "active",
+    status_reason: null,
+    supersedes: $a.supersedes,
+    superseded_by: null,
+    guessed: $a.guessed
+  };
+
+def add_rule($a; $now_iso; $now):
+  . as $s
+  | ($a | _check_args($a)) as $a
+  | ([$a.supersedes[] | select(. as $id | any($s.rules[]; .id == $id and .status == "active") | not)]) as $missing
+  | if ($missing | length) > 0 then
+      {ok: false, error: "can't replace \($missing | join(", ")): no active rule with that id (see: nsit list)"}
+    else
+      [similar_rules($a.text)[] | select(.id | IN($a.supersedes[]) | not)] as $sim
+      | if ($sim | length) > 0 and ($a.force | not) then {ok: false, similar: $sim}
+        else
+          "R\($s.next_id)" as $id
+          | new_rule($a; $id; $now_iso; $now) as $r
+          | {ok: true, rule: $r, store: ($s
+              | .next_id += 1
+              | .rules |= map(
+                  if (.id | IN($a.supersedes[])) then
+                    .status = "superseded" | .superseded_by = $id | .status_reason = "replaced by \($id)" | .ended = $now_iso
+                  else . end)
+              | .rules += [$r])}
+        end
+    end;
+
+def forget_rule($id; $why; $now_iso):
+  if any(.rules[]; .id == $id and .status == "active") | not then
+    {ok: false, error: "no active rule \($id) (see: nsit list --all)"}
+  else
+    {ok: true, store: (.rules |= map(
+      if .id == $id then .status = "retired" | .status_reason = ($why // "the user asked to forget it") | .ended = $now_iso
+      else . end))}
+  end;

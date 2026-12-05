@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# nsit: the never-say-it-twice rule store, for Claude (on its Bash PATH while the plugin is on) and for people.
+# Bash 3.2 compatible. Needs jq.
+. "$(cd "$(dirname "$0")/.." && pwd)/lib/common.sh"
+
+usage() {
+  cat <<'EOF'
+nsit: remembered project rules (never-say-it-twice)
+
+  nsit add --text "..." [options]     remember a rule; prints what to tell the user
+  nsit list [--all]                   active rules (--all: also retired, superseded, expired)
+  nsit show <id>                      everything about one rule: who, when, why, scope, history
+  nsit forget <id> [--reason "..."]   stop using a rule (kept in the store as retired)
+  nsit render                         regenerate CLAUDE.md's block and .claude/rules/nsit/
+
+add options:
+  --reason "..."          why the rule exists (the user's words if they gave one)
+  --guessed reason|expires  mark the reason or the end condition as your guess (repeatable)
+  --path GLOB             only applies to matching files, e.g. "src/api/**" (repeatable)
+  --expires TYPE:VALUE    when the rule ends (repeatable; any one ends it), e.g.
+                          date:2026-12-20  ttl_days:7  session  branch_merged:feature/x[@main]
+                          pr_merged:123  tag_exists:v2.*  version_tag_gte:2.0.0
+                          version_gte:2.0.0[@package.json]  changelog_has:2.0.0[@CHANGELOG.md]
+                          dependency_gte:react@19.0.0  branch_deleted:x  branch_exists:release/2.0
+                          commit_matches:REGEX  path_exists:P  path_missing:P  manual
+                          or JSON: '{"type":"file_lacks","file":"config/flags.json","pattern":"newCheckout"}'
+                          '{"type":"all","of":[{"type":"tag_exists","value":"v2.*"},{"type":"path_missing","value":"src/old/"}]}'
+  --block-command REGEX   enforce: matches each simple command, e.g. '^npm (install|i)( |$)' (repeatable)
+  --block-path GLOB       enforce: edits/writes to matching files (repeatable)
+  --mode escalate|block|remind   escalate (default): remind on the first slip, then block
+  --alternative "..."     what to do instead (shown when blocking)
+  --kind instruction|prohibition|fact   fact = how the project really works (learned from a failure)
+  --supersedes ID         this rule replaces ID (repeatable)
+  --quote "..."           the user's own words
+  --author "..."          who said it (default: git user.name)
+  --source prompt|failure|manual
+  --anchor PATH           a file, folder or script the rule depends on (repeatable)
+  --force                 save even if a similar rule exists
+EOF
+}
+
+die() { printf 'nsit: %s\n' "$*" >&2; exit 2; }
+push() { jq -c --arg v "$2" '. + [$v]' <<<"$1"; }
+clean_jq_error() { sed -e 's/^jq: error (at [^)]*): //' -e 's/^jq: error: //'; }
+
+command -v jq >/dev/null 2>&1 || die "jq is not installed; install it to use never-say-it-twice"
+
+# Normalise a path glob to project-relative form; folders become "folder/**".
+norm_glob() {
+  local p="$1" root="$2"
+  case "$p" in "$root"/*) p="${p#"$root"/}" ;; esac
+  p="${p#./}"; p="${p#/}"
+  case "$p" in
+    */) p="${p}**" ;;
+    *[\*\?\{]*) ;;
+    *) [ -d "$root/$p" ] && p="${p%/}/**" ;;
+  esac
+  printf '%s\n' "$p"
+}
+
+cmd_add() {
+  local root text="" reason="" kind="" mode="" alternative="" quote="" author="" source="" force=false
+  local paths='[]' tasks='[]' commands='[]' block_commands='[]' block_paths='[]' expires='[]' anchors='[]' supersedes='[]' guessed='[]'
+  root="$(nsit_root_from_cli)"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --text|-t) text="$2"; shift ;;
+      --reason) reason="$2"; shift ;;
+      --kind) kind="$2"; shift ;;
+      --path) paths="$(push "$paths" "$(norm_glob "$2" "$root")")"; shift ;;
+      --task) tasks="$(push "$tasks" "$2")"; shift ;;
+      --command) commands="$(push "$commands" "$2")"; shift ;;
+      --block-command) block_commands="$(push "$block_commands" "$2")"; shift ;;
+      --block-path) block_paths="$(push "$block_paths" "$(norm_glob "$2" "$root")")"; shift ;;
+      --mode) mode="$2"; shift ;;
+      --alternative) alternative="$2"; shift ;;
+      --expires) expires="$(push "$expires" "$2")"; shift ;;
+      --anchor) anchors="$(push "$anchors" "$2")"; shift ;;
+      --quote) quote="$2"; shift ;;
+      --author) author="$2"; shift ;;
+      --source) source="$2"; shift ;;
+      --supersedes) supersedes="$(push "$supersedes" "$2")"; shift ;;
+      --guessed) guessed="$(push "$guessed" "$2")"; shift ;;
+      --force) force=true ;;
+      -h|--help) usage; exit 0 ;;
+      --*) die "unknown option $1 (see: nsit --help)" ;;
+      *) text="${text:+$text }$1" ;;
+    esac
+    shift || die "option needs a value"
+  done
+  [ -n "$text" ] || die 'a rule needs text: nsit add --text "..."'
+  [ -n "$author" ] || author="$(git -C "$root" config user.name 2>/dev/null)"
+  [ -n "$author" ] || author="user"
+
+  local args result store id
+  args="$(jq -n \
+    --arg text "$text" --arg reason "$reason" --arg kind "$kind" --arg mode "$mode" \
+    --arg alternative "$alternative" --arg quote "$quote" --arg author "$author" --arg source "$source" \
+    --argjson force "$force" --argjson paths "$paths" --argjson tasks "$tasks" --argjson commands "$commands" \
+    --argjson block_commands "$block_commands" --argjson block_paths "$block_paths" --argjson expires "$expires" \
+    --argjson anchors "$anchors" --argjson supersedes "$supersedes" --argjson guessed "$guessed" \
+    'def opt: if . == "" then null else . end;
+     {text: $text, reason: ($reason | opt), kind: ($kind | opt), mode: ($mode | opt),
+      alternative: ($alternative | opt), quote: ($quote | opt), author: $author, source: ($source | opt),
+      force: $force, paths: $paths, tasks: $tasks, commands: $commands,
+      block_commands: $block_commands, block_paths: $block_paths, expires: $expires,
+      anchors: $anchors, supersedes: $supersedes, guessed: $guessed}')" || die "could not read the options"
+
+  nsit_ensure_store "$root" || die "could not create $root/.claude/nsit"
+  nsit_lock "$root"
+  store="$(nsit_store "$root")"
+  result="$(nsit_jq -c --argjson a "$args" --arg now_iso "$(nsit_now_iso)" --argjson now "$(nsit_now_epoch)" \
+    'include "store"; add_rule($a; $now_iso; $now)' "$store" 2>&1)" || die "$(printf '%s' "$result" | clean_jq_error)"
+
+  if [ "$(jq -r '.ok' <<<"$result")" = "true" ]; then
+    id="$(jq -r '.rule.id' <<<"$result")"
+    jq '.store' <<<"$result" | nsit_store_write "$root" || die "could not write $store"
+    nsit_render "$root"
+    nsit_jq -r --arg id "$id" 'include "render"; .rules[] | select(.id == $id) | announce' "$store"
+  elif [ "$(jq -r 'has("similar")' <<<"$result")" = "true" ]; then
+    jq -r '"Not saved: this looks like a rule that already exists, or its opposite.",
+           (.similar[] | "  \(.id) (\(.score * 100 | floor)% similar): \(.text)"),
+           "If the new rule replaces or contradicts it, run the same command again with --supersedes \(.similar[0].id).",
+           "If it really is a different rule, add --force."' <<<"$result"
+    exit 3
+  else
+    die "$(jq -r '.error' <<<"$result")"
+  fi
+}
+
+cmd_list() {
+  local root store filter='active_rules[]'
+  root="$(nsit_root_from_cli)"; store="$(nsit_store "$root")"
+  [ "${1:-}" = "--all" ] && filter='.rules[]'
+  [ -f "$store" ] || { echo "No rules remembered yet."; return 0; }
+  nsit_jq -r "include \"render\"; [$filter] | if length == 0 then \"No active rules.\" else .[] | list_line end" "$store"
+}
+
+cmd_show() {
+  local root store viol
+  [ -n "${1:-}" ] || die "usage: nsit show <id>"
+  root="$(nsit_root_from_cli)"; store="$(nsit_store "$root")"; viol="$root/.claude/nsit/local/violations.json"
+  [ -f "$store" ] || die "no rules remembered yet"
+  nsit_jq -r --arg id "$1" --slurpfile v <(cat "$viol" 2>/dev/null || echo '{}') \
+    'include "render"; [.rules[] | select(.id == $id)] | if length == 0 then "No rule \($id)." else .[0] | show_rule($v[0]) end' "$store"
+}
+
+cmd_forget() {
+  local root store id="" why="" result
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --reason) why="$2"; shift ;;
+      --*) die "unknown option $1" ;;
+      *) id="$1" ;;
+    esac
+    shift || die "option needs a value"
+  done
+  [ -n "$id" ] || die "usage: nsit forget <id> [--reason \"...\"]"
+  root="$(nsit_root_from_cli)"; store="$(nsit_store "$root")"
+  [ -f "$store" ] || die "no rules remembered yet"
+  nsit_lock "$root"
+  result="$(nsit_jq -c --arg id "$id" --arg why "$why" --arg now_iso "$(nsit_now_iso)" \
+    'include "store"; forget_rule($id; (if $why == "" then null else $why end); $now_iso)' "$store")" || die "could not read $store"
+  [ "$(jq -r '.ok' <<<"$result")" = "true" ] || die "$(jq -r '.error' <<<"$result")"
+  jq '.store' <<<"$result" | nsit_store_write "$root" || die "could not write $store"
+  nsit_render "$root"
+  nsit_jq -r --arg id "$id" '.rules[] | select(.id == $id) | "Forgot \(.id): \(.text)\nIt is no longer in CLAUDE.md or .claude/rules; .claude/nsit/rules.json keeps it as retired, for the record."' "$store"
+}
+
+cmd_render() {
+  local root; root="$(nsit_root_from_cli)"
+  [ -f "$(nsit_store "$root")" ] || { echo "No rules remembered yet."; return 0; }
+  nsit_lock "$root"; nsit_render "$root"; echo "Rendered rules for $root"
+}
+
+case "${1:-}" in
+  add) shift; cmd_add "$@" ;;
+  list|ls) shift; cmd_list "$@" ;;
+  show|why) shift; cmd_show "$@" ;;
+  forget|rm) shift; cmd_forget "$@" ;;
+  render) shift; cmd_render "$@" ;;
+  ""|-h|--help|help) usage ;;
+  *) die "unknown command $1 (see: nsit --help)" ;;
+esac
