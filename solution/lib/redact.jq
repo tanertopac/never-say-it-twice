@@ -50,7 +50,7 @@ def redact_with($vals):
   else
     reduce $vals[] as $v (.; split($v) | join("[REDACTED]"))
     | reduce _token_patterns[] as $p (.; gsub($p; "[REDACTED]"))
-    # credentials inside URLs: scheme://user:pass@host
+    # credentials inside URLs: the user and password before the @ in a URL
     | gsub("(?<s>[A-Za-z][A-Za-z0-9+.-]*://)[^/\\s:@]+:[^/\\s@]+@"; "\(.s)[REDACTED]@")
     # Authorization header values
     | gsub("(?<k>\\b(?:[Bb]earer|[Bb]asic|[Tt]oken))\\s+[A-Za-z0-9._~+/=-]{16,}"; "\(.k) [REDACTED]")
