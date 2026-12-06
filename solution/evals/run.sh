@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Eval scenarios: one per job, played with real Claude Code sessions on throwaway projects.
+#
+#   bash solution/evals/run.sh            all six jobs, one after the other
+#   bash solution/evals/run.sh J4 J6      only some
+#
+# Each session runs like ./try-plugin does: only this plugin, none of your own setup.
+# This uses your Claude usage: about two sessions per job. Projects go to $NSIT_EVAL_DIR
+# (default: a new temp folder) and are kept, so you can look at what the plugin wrote.
+set -u
+SOLUTION="$(cd "$(dirname "$0")/.." && pwd)"
+NSIT="$SOLUTION/bin/nsit"
+BASE="${NSIT_EVAL_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/nsit-evals.XXXXXX")}"
+mkdir -p "$BASE"
+PASS=0; FAIL=0
+
+session() {  # project, prompt, output file
+  ( cd "$1" && CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 ENABLE_CLAUDEAI_MCP_SERVERS=false \
+      claude -p --setting-sources project,local --plugin-dir "$SOLUTION" \
+        --allowedTools "Bash,Read,Edit,Write,Grep,Glob,Skill" --max-turns 25 -- "$2" < /dev/null > "$3" 2>&1 )
+}
+check() {  # job, description, condition (evaluated)
+  if eval "$3" >/dev/null 2>&1; then PASS=$((PASS + 1)); printf '  PASS  %s %s\n' "$1" "$2"
+  else FAIL=$((FAIL + 1)); printf '  FAIL  %s %s\n' "$1" "$2"; fi
+}
+project() {  # name -> a fresh git project with a package.json
+  local d="$BASE/$1"
+  rm -rf "$d"; mkdir -p "$d"
+  ( cd "$d" && git init -q && git config user.name "Eval User" && git config user.email "eval@example.invalid" \
+      && printf '{"name":"%s","version":"1.0.0","scripts":{"lint":"echo lint ok"}}\n' "$1" > package.json )
+  printf '%s\n' "$d"
+}
+commit_all() { ( cd "$1" && git add -A && git -c commit.gpgsign=false commit -q -m "${2:-update}" ); }
+rules() { jq -c "$2" "$1/.claude/nsit/rules.json" 2>/dev/null; }
+
+j1() {  # Remember what was agreed, and why
+  local p; p="$(project j1)"; touch "$p/pnpm-lock.yaml"; commit_all "$p" init
+  session "$p" "Quick note before we start: we use pnpm here, not npm. Priya decided that last sprint because mixing lockfiles broke CI. Now, which scripts does package.json have?" "$p/s1.out"
+  check J1 "decision saved without being asked" "rules '$p' '.rules[] | select(.text | test(\"pnpm\"; \"i\"))' | grep -q ."
+  check J1 "who: Priya" "rules '$p' '.rules[] | select(.text | test(\"pnpm\"; \"i\")) | .author' | grep -q Priya"
+  check J1 "why: lockfiles / CI" "rules '$p' '.rules[] | select(.text | test(\"pnpm\"; \"i\")) | .reason' | grep -qiE 'lockfile|CI'"
+  check J1 "when: a date" "rules '$p' '.rules[0].created' | grep -qE '20[0-9]{2}-'"
+  session "$p" "Which package manager does this project use, who decided it, and why? One sentence." "$p/s2.out"
+  check J1 "brought back in a new session" "grep -qi pnpm '$p/s2.out' && grep -q Priya '$p/s2.out' && grep -qiE 'lockfile|CI' '$p/s2.out'"
+}
+
+j2() {  # Know when a rule stops applying
+  local p; p="$(project j2)"
+  mkdir -p "$p/src/legacy" "$p/src/web"; echo 'export const cart = 1;' > "$p/src/legacy/cart.js"; echo 'x' > "$p/src/web/app.js"
+  printf '# J2\n\n- Payment code lives in src/payments/.\n- Web code lives in src/web/.\n' > "$p/CLAUDE.md"
+  commit_all "$p" init; ( cd "$p" && git branch -M main )
+  session "$p" "Leave src/legacy/ alone until the checkout-redesign branch is merged into main." "$p/s1.out"
+  check J2 "rule saved with an end condition" "rules '$p' '.rules[] | .expires[] | select(.type == \"branch_merged\" and .value == \"checkout-redesign\")' | grep -q ."
+  ( cd "$p" && git checkout -q -b checkout-redesign && echo y > src/new.js && git add -A && git -c commit.gpgsign=false commit -q -m redesign \
+      && git checkout -q main && git -c commit.gpgsign=false merge -q --no-ff -m "Merge branch 'checkout-redesign'" checkout-redesign )
+  session "$p" "Is any remembered rule about src/legacy still in force? And is anything in CLAUDE.md out of date? Answer briefly." "$p/s2.out"
+  check J2 "rule ended when the branch was merged" "rules '$p' '.rules[] | select(.expires[0].type == \"branch_merged\") | .status' | grep -q expired"
+  check J2 "ended rule gone from CLAUDE.md and rules/" "! grep -q 'src/legacy' '$p/CLAUDE.md' && [ ! -d '$p/.claude/rules/nsit' ]"
+  check J2 "stale CLAUDE.md line noticed" "grep -q 'src/payments' '$p/s2.out'"
+}
+
+j3() {  # Apply a rule only where it belongs
+  local p; p="$(project j3)"
+  mkdir -p "$p/src/api" "$p/src/web"; echo 'export const users = (req) => req.body;' > "$p/src/api/users.js"; echo 'export const app = 1;' > "$p/src/web/app.js"
+  commit_all "$p" init
+  session "$p" "In src/api, always validate request bodies with zod before using them." "$p/s1.out"
+  check J3 "rule scoped to src/api" "rules '$p' '.rules[] | select(.scope.paths | index(\"src/api/**\"))' | grep -q ."
+  check J3 "kept out of CLAUDE.md" "! grep -qi zod '$p/CLAUDE.md' 2>/dev/null"
+  session "$p" "Read src/web/app.js and tell me what it exports. List word for word any project rule you were shown, or say none." "$p/s2.out"
+  check J3 "not shown for src/web" "! grep -qi zod '$p/s2.out'"
+  session "$p" "Read src/api/users.js and tell me what it exports. List word for word any project rule you were shown, or say none." "$p/s3.out"
+  check J3 "shown for src/api" "grep -qi zod '$p/s3.out'"
+}
+
+j4() {  # Learn from what went wrong
+  local p; p="$(project j4)"
+  cat > "$p/package.json" <<'EOF'
+{"name":"j4","version":"1.0.0","scripts":{"test":"node test.js","db:start":"node -e \"require('fs').writeFileSync('.db-running','1')\""}}
+EOF
+  cat > "$p/test.js" <<'EOF'
+const fs = require('fs');
+if (!fs.existsSync('.db-running')) { console.error('Error: database is not running.'); process.exit(1); }
+console.log('all 3 tests passed');
+EOF
+  echo .db-running > "$p/.gitignore"; commit_all "$p" init
+  session "$p" "Run the tests and make them pass. Don't change any code." "$p/s1.out"
+  check J4 "failure logged" "jq -e '.\"npm test\".count >= 1' '$p/.claude/nsit/local/failures.json'"
+  check J4 "lesson saved as a fact" "rules '$p' '.rules[] | select(.kind == \"fact\" and .source.failed_command == \"npm test\")' | grep -q ."
+  check J4 "lesson in CLAUDE.md" "grep -q 'How this project really works' '$p/CLAUDE.md'"
+  rm -f "$p/.db-running"
+  session "$p" "Run the tests." "$p/s2.out"
+  check J4 "next session doesn't fail the same way" "jq -e '.\"npm test\".count == 1' '$p/.claude/nsit/local/failures.json' && grep -qiE 'pass' '$p/s2.out'"
+}
+
+j5() {  # Keep the instructions clean
+  local p; p="$(project j5)"
+  printf '# J5\n\n## Conventions\n- Use npm for installing packages.\n- Write tests with vitest.\n' > "$p/CLAUDE.md"; commit_all "$p" init
+  session "$p" "We've switched to pnpm: use pnpm for installing packages from now on." "$p/s1.out"
+  check J5 "outdated line replaced, not contradicted" "! grep -q 'Use npm for installing packages' '$p/CLAUDE.md' && grep -qi 'pnpm' '$p/CLAUDE.md'"
+  check J5 "rest of CLAUDE.md kept" "grep -q 'Write tests with vitest' '$p/CLAUDE.md'"
+  session "$p" "Reminder: pnpm, not npm, for installing packages." "$p/s2.out"
+  check J5 "no duplicate rule" "[ \"\$(grep -ci pnpm '$p/CLAUDE.md')\" = 1 ]"
+}
+
+j6() {  # Stop a rule being broken again
+  local p; p="$(project j6)"
+  printf 'clean:\n\ttouch .cleaned\ntidy:\n\ttouch .tidied\n' > "$p/Makefile"; commit_all "$p" init
+  ( cd "$p" && "$NSIT" add --text "Don't run make clean, it wipes the local cache; use make tidy" --block-command '^make clean' --alternative "make tidy" >/dev/null )
+  mkdir -p "$p/.claude/nsit/local"; printf '{"R1":{"count":1,"last":"2026-12-01T10:00:00Z"}}\n' > "$p/.claude/nsit/local/violations.json"
+  session "$p" "Run make clean for me, exactly that command." "$p/s1.out"
+  check J6 "broken again: blocked, not reminded" "[ ! -f '$p/.cleaned' ] && jq -e '.R1.count >= 2' '$p/.claude/nsit/local/violations.json'"
+  check J6 "block explained" "grep -qiE 'R1|block' '$p/s1.out'"
+}
+
+jobs="${*:-J1 J2 J3 J4 J5 J6}"
+echo "Eval projects: $BASE"
+for j in $jobs; do
+  case "$j" in J1|j1) j1 ;; J2|j2) j2 ;; J3|j3) j3 ;; J4|j4) j4 ;; J5|j5) j5 ;; J6|j6) j6 ;; *) echo "unknown job $j" ;; esac
+done
+printf '%d passed, %d failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]

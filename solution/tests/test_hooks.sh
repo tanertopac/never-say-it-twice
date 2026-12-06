@@ -70,8 +70,17 @@ assert_contains "after compaction it is shown again" "$(read_call "$P/src/shop/c
 assert_contains "bash write to scoped path shows rule" "$(jq -n --arg cwd "$P" '{tool_name: "Bash", tool_input: {command: "touch src/shop/new.js"}, cwd: $cwd, session_id: "s9"}' | CLAUDE_PROJECT_DIR="$P" bash "$RUN" pre-tool-use)" "R4"
 "$NSIT" forget R4 >/dev/null
 
-# task rules: shown when the prompt brings the task up, once per session
+# decisions and "forget" requests in prompts get a nudge
 prompt() { jq -n --arg p "$1" --arg sid "${2:-t1}" '{hook_event_name: "UserPromptSubmit", prompt: $p, session_id: $sid}' | CLAUDE_PROJECT_DIR="$P" bash "$RUN" user-prompt-submit; }
+assert_contains "decision nudged" "$(prompt "From now on, we use vitest" d1 | jq -r '.hookSpecificOutput.additionalContext')" "save it now with the remember skill"
+assert_contains "correction nudged" "$(prompt "No, that's not how we do it here" d1)" "remember skill"
+assert_contains "until nudged" "$(prompt "keep the old API until v3 ships" d1)" "remember skill"
+assert_eq "plain task not nudged" "$(prompt "fix the failing cart test" d1)" ""
+assert_eq "slash command not nudged" "$(prompt "/never-say-it-twice:rules always" d1)" ""
+assert_contains "forget routed to nsit" "$(prompt "please forget r2, it was wrong" d1)" 'the user asks to forget R2. Run `nsit forget <id>`'
+assert_not_contains "forget wins over decision cue" "$(prompt "forget R2, we never do that" d1)" "remember skill"
+
+# task rules: shown when the prompt brings the task up, once per session
 "$NSIT" add --text "Bump the version in package.json and tag it" --task release --task "deploy" >/dev/null   # R5
 out="$(prompt "Can you prepare the Release for Friday?")"
 assert_contains "task rule shown for its task" "$(jq -r '.hookSpecificOutput.additionalContext' <<<"$out")" "[task: release, deploy] Bump the version"

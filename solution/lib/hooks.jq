@@ -221,7 +221,28 @@ def pre_tool_use($s; $v; $ctx; $root; $f):
         else null end)
     };
 
-# UserPromptSubmit: task rules whose task the prompt mentions, once per session.
+# Phrases that usually mean the user is stating a lasting decision, convention or correction.
+def _decision_cues: [
+  "from now on", "going forward", "moving forward", "from here on", "in (the )?future",
+  "\\balways\\b", "\\bnever\\b",
+  "\\b(don'?t|do not|stop|quit) (ever |again |anymore )?(use|using|run|running|touch|touching|edit|editing|change|changing|commit|push|add|call|import|install|delete|modify)\\b",
+  "\\bleave [^.?!]{1,60} alone\\b", "\\b(freeze|frozen|hands off)\\b",
+  "\\b(keep|leave|don'?t|do not)\\b[^.?!]{0,80}\\buntil\\b",
+  "\\bwe (use|prefer|don'?t use|do not use|switched to|moved to|decided|agreed|standardi[sz]ed on)\\b",
+  "\\b(our|the) (convention|rule|policy|standard) (is|says)\\b",
+  "\\bremember (that|to)\\b", "\\bmake sure (to|you)\\b[^.?!]{0,60}\\b(every|each|whenever)\\b",
+  "\\bthe reason (we|is)\\b", "\\bbecause we\\b",
+  "\\b(that'?s|this is) (wrong|not how|not what)\\b", "\\bi (told|asked) you\\b", "\\byou keep\\b",
+  "^\\s*(no|nope)[,.!]\\s"
+];
+
+# The first decision cue in a prompt, or null.
+def decision_cue:
+  . as $p
+  | first(_decision_cues[] as $c | $p | match($c; "i") | .string) // null;
+
+# UserPromptSubmit: task rules whose task the prompt mentions, once per session; and a nudge
+# to save a decision, or to forget a rule, when the prompt looks like one.
 # Output: {shown: [ids], out: hook JSON or null}
 def prompt_rules($s; $ctx):
   . as $in
@@ -232,8 +253,16 @@ def prompt_rules($s; $ctx):
       | .id as $id
       | select(any($seen[]; . == $id) | not)
       | select(any(.scope.tasks[]; . as $t | $p | test("(^|[^A-Za-z0-9])" + ($t | re_escape); "i"))) ] as $rules
+  | (if ($p | test("^\\s*/")) then null else ($p | decision_cue) end) as $cue
+  | ([$p | scan("(?i)\\bforget\\s+(?:rule\\s+)?(R[0-9]+)\\b") | .[0] | ascii_upcase] | unique) as $forget
+  | [ (if ($forget | length) > 0 then
+         "never-say-it-twice: the user asks to forget \($forget | join(", ")). Run `nsit forget <id>` for each (add --reason with their reason, if they gave one) and confirm in one line."
+       elif $cue != null then
+         "never-say-it-twice: this message may state a decision, convention or correction (\"\($cue)\"). If it sets something that should hold beyond this task, save it now with the remember skill (who, why, where it applies, when it ends) and show the announcement, then carry on. If it is only about the task at hand, ignore this."
+       else empty end),
+      (if ($rules | length) > 0 then
+         "Project rules for this task (never-say-it-twice):\n" + ([$rules[] | "- [task: \(.scope.tasks | join(", "))] " + (rule_line | ltrimstr("- "))] | join("\n"))
+       else empty end) ] as $parts
   | { shown: [$rules[].id],
-      out: (if ($rules | length) == 0 then null else
-        { hookSpecificOutput: {
-            hookEventName: "UserPromptSubmit",
-            additionalContext: ("Project rules for this task (never-say-it-twice):\n" + ([$rules[] | "- [task: \(.scope.tasks | join(", "))] " + (rule_line | ltrimstr("- "))] | join("\n"))) } } end) };
+      out: (if ($parts | length) == 0 then null else
+        { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: ($parts | join("\n\n")) } } end) };

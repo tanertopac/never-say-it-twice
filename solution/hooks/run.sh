@@ -67,10 +67,9 @@ mark_shown() {
 }
 
 user_prompt_submit() {
-  [ -f "$store" ] || return 0
   local result
   result="$(printf '%s' "$input" | nsit_jq -c \
-    --slurpfile s "$store" \
+    --slurpfile s <(cat "$store" 2>/dev/null || echo '{"rules":[]}') \
     --slurpfile c <(cat "$ctx" 2>/dev/null || echo '{}') \
     'include "hooks"; prompt_rules($s[0]; $c[0])' 2>/dev/null)" || return 0
   mark_shown "$result"
