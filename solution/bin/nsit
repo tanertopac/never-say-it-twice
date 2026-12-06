@@ -11,6 +11,8 @@ nsit: remembered project rules (never-say-it-twice)
   nsit list [--all]                   active rules (--all: also retired, superseded, expired)
   nsit show <id>                      everything about one rule: who, when, why, scope, history
   nsit forget <id> [--reason "..."]   stop using a rule (kept in the store as retired)
+  nsit tidy                           look-alike rules to merge, and stale ones
+  nsit check                          end rules whose condition is met, flag stale ones and stale CLAUDE.md lines
   nsit render                         regenerate CLAUDE.md's block and .claude/rules/nsit/
 
 add options:
@@ -30,11 +32,16 @@ add options:
   --mode escalate|block|remind   escalate (default): remind on the first slip, then block
   --alternative "..."     what to do instead (shown when blocking)
   --kind instruction|prohibition|fact   fact = how the project really works (learned from a failure)
-  --supersedes ID         this rule replaces ID (repeatable)
+  --supersedes ID         this rule replaces rule ID, or a hand-written line given as CLAUDE.md:LINE,
+                          which is then taken out of CLAUDE.md (repeatable)
   --quote "..."           the user's own words
   --author "..."          who said it (default: git user.name)
   --source prompt|failure|manual
-  --anchor PATH           a file, folder or script the rule depends on (repeatable)
+  --anchor PATH           a file, folder or script:NAME the rule depends on (repeatable; paths and
+                          scripts named in the text and globs are found on their own). If one
+                          disappears, the rule is flagged as possibly stale.
+  --fixes "COMMAND"       for a fact learned from a failure: the command that failed (e.g. "npm test");
+                          the plugin then shows this rule whenever that command is about to run or fails
   --force                 save even if a similar rule exists
 EOF
 }
@@ -59,7 +66,7 @@ norm_glob() {
 }
 
 cmd_add() {
-  local root text="" reason="" kind="" mode="" alternative="" quote="" author="" source="" force=false
+  local root text="" reason="" kind="" mode="" alternative="" quote="" author="" source="" force=false fixes=""
   local paths='[]' tasks='[]' commands='[]' block_commands='[]' block_paths='[]' expires='[]' anchors='[]' supersedes='[]' guessed='[]'
   root="$(nsit_root_from_cli)"
   while [ $# -gt 0 ]; do
@@ -82,6 +89,7 @@ cmd_add() {
       --supersedes) supersedes="$(push "$supersedes" "$2")"; shift ;;
       --guessed) guessed="$(push "$guessed" "$2")"; shift ;;
       --force) force=true ;;
+      --fixes) fixes="$2"; shift ;;
       -h|--help) usage; exit 0 ;;
       --*) die "unknown option $1 (see: nsit --help)" ;;
       *) text="${text:+$text }$1" ;;
@@ -89,8 +97,54 @@ cmd_add() {
     shift || die "option needs a value"
   done
   [ -n "$text" ] || die 'a rule needs text: nsit add --text "..."'
+  if [ -n "$fixes" ]; then
+    fixes="$(nsit_jq -n -r --arg c "$fixes" 'include "match"; $c | command_sig // empty')"
+    [ -n "$fixes" ] || die "--fixes needs the command that failed, e.g. --fixes \"npm test\""
+    [ -n "$kind" ] || kind="fact"
+    [ -n "$source" ] || source="failure"
+  fi
   [ -n "$author" ] || author="$(git -C "$root" config user.name 2>/dev/null)"
   [ -n "$author" ] || author="user"
+
+  # end conditions: parse, pin branch_merged to the target's current tip, refuse ones already met
+  local now_epoch parsed pth into sha pre res met auto a
+  now_epoch="$(nsit_now_epoch)"
+  parsed="$(nsit_jq -n -c --argjson e "$expires" --argjson now "$now_epoch" 'include "store"; [$e[] | parse_expiry($now)]' 2>&1)" ||
+    die "$(printf '%s' "$parsed" | clean_jq_error)"
+  NSIT_ROOT="$root"
+  while IFS="$US" read -r pth into; do
+    [ -n "$pth" ] || continue
+    [ -n "$into" ] || into="$(nsit_default_branch)"
+    sha="$(nsit_git rev-parse "$(nsit_branch_ref "$into")")" || continue
+    parsed="$(jq -c --argjson p "$pth" --arg s "$sha" --arg i "$into" 'setpath($p + ["into"]; $i) | setpath($p + ["into_at"]; $s)' <<<"$parsed")"
+  done < <(jq -r --arg us "$US" 'paths(objects | select(.type? == "branch_merged")) as $p | ($p | tojson) + $us + (getpath($p).into // "")' <<<"$parsed")
+  if [ "$force" != true ] && [ "$parsed" != "[]" ]; then
+    pre="$(jq -n -c --argjson e "$parsed" --arg c "$(nsit_now_iso)" '{rules: [{id: "NEW", status: "active", created: $c, expires: $e}]}')"
+    res="$(nsit_jq -r 'include "expiry"; check_leaves | leaves_rows' <<<"$pre" | nsit_eval_leaves add)"
+    met="$(nsit_jq -r --argjson res "$res" 'include "render"; include "expiry"; .rules[0] | ended_by($res) | select(. != null) | "until " + expiry_clause' <<<"$pre")"
+    [ -z "$met" ] || die "the end condition \"$met\" is already met, so the rule would end at once. Check the condition, or add --force to save it anyway."
+  fi
+  expires="$parsed"
+
+  # what the rule depends on, so it can be flagged when the code moves
+  while IFS= read -r a; do
+    case "$a" in ""|script:*|make:*) ;; *) nsit_path_exists "$a" || die "--anchor $a doesn't exist in $root" ;; esac
+  done < <(jq -r '.[]' <<<"$anchors")
+  auto="$(nsit_auto_anchors "$root" "$text" "$(jq -c -n --argjson a "$paths" --argjson b "$block_paths" '$a + $b')")"
+  anchors="$(jq -c -n --argjson a "$anchors" --argjson b "$auto" '$a + $b | unique')"
+
+  # hand-written CLAUDE.md lines: compared with the new rule, and replaced with --supersedes CLAUDE.md:N
+  local md mdrel mdjson lines replaced='[]'
+  md="$root/CLAUDE.md"; [ ! -f "$md" ] && [ -f "$root/.claude/CLAUDE.md" ] && md="$root/.claude/CLAUDE.md"
+  mdrel="${md#"$root"/}"
+  if [ -f "$md" ]; then mdjson="$(jq -n -c --arg f "$mdrel" --rawfile t "$md" '{file: $f, text: $t}')"; else mdjson='{}'; fi
+  if jq -e 'any(.[]; test("^[^R].*:[0-9]+$"))' <<<"$supersedes" >/dev/null; then
+    lines="$(nsit_jq -c --argjson md "$mdjson" 'include "store"; ($md.text // "") | md_lines($md.file // "CLAUDE.md")' -n)"
+    replaced="$(jq -c --argjson l "$lines" '[.[] | select(test("^[^R].*:[0-9]+$")) as $ref | ($l[] | select(.id == $ref)) // {missing: $ref}]' <<<"$supersedes")"
+    a="$(jq -r '[.[] | select(.missing) | .missing] | join(", ")' <<<"$replaced")"
+    [ -z "$a" ] || die "can't replace $a: no hand-written instruction on that line of $mdrel"
+    supersedes="$(jq -c '[.[] | select(test("^[^R].*:[0-9]+$") | not)]' <<<"$supersedes")"
+  fi
 
   local args result store id
   args="$(jq -n \
@@ -98,29 +152,48 @@ cmd_add() {
     --arg alternative "$alternative" --arg quote "$quote" --arg author "$author" --arg source "$source" \
     --argjson force "$force" --argjson paths "$paths" --argjson tasks "$tasks" --argjson commands "$commands" \
     --argjson block_commands "$block_commands" --argjson block_paths "$block_paths" --argjson expires "$expires" \
-    --argjson anchors "$anchors" --argjson supersedes "$supersedes" --argjson guessed "$guessed" \
+    --argjson anchors "$anchors" --argjson supersedes "$supersedes" --argjson guessed "$guessed" --argjson replaced "$replaced" \
     'def opt: if . == "" then null else . end;
      {text: $text, reason: ($reason | opt), kind: ($kind | opt), mode: ($mode | opt),
       alternative: ($alternative | opt), quote: ($quote | opt), author: $author, source: ($source | opt),
       force: $force, paths: $paths, tasks: $tasks, commands: $commands,
       block_commands: $block_commands, block_paths: $block_paths, expires: $expires,
-      anchors: $anchors, supersedes: $supersedes, guessed: $guessed}')" || die "could not read the options"
+      anchors: $anchors, supersedes: $supersedes, guessed: $guessed, replaced_lines: $replaced}')" || die "could not read the options"
 
   nsit_ensure_store "$root" || die "could not create $root/.claude/nsit"
   nsit_lock "$root"
   store="$(nsit_store "$root")"
   result="$(nsit_jq -c --argjson a "$args" --arg now_iso "$(nsit_now_iso)" --argjson now "$(nsit_now_epoch)" \
-    'include "store"; add_rule($a; $now_iso; $now)' "$store" 2>&1)" || die "$(printf '%s' "$result" | clean_jq_error)"
+    --argjson md "$mdjson" 'include "store"; add_rule($a; $now_iso; $now; $md)' "$store" 2>&1)" || die "$(printf '%s' "$result" | clean_jq_error)"
 
   if [ "$(jq -r '.ok' <<<"$result")" = "true" ]; then
     id="$(jq -r '.rule.id' <<<"$result")"
     jq '.store' <<<"$result" | nsit_store_write "$root" || die "could not write $store"
+    if [ -n "$fixes" ]; then
+      # link the failure log entry to this rule, and keep the command on the rule (it goes through redaction)
+      jq --arg id "$id" --arg c "$fixes" '(.rules[] | select(.id == $id) | .source.failed_command) = $c' "$store" | nsit_store_write "$root"
+      local fl="$root/.claude/nsit/local/failures.json"
+      (cat "$fl" 2>/dev/null || echo '{}') |
+        jq --arg id "$id" --arg c "$fixes" --arg now "$(nsit_now_iso)" '.[$c] = ((.[$c] // {sig: $c, first: $now, count: 0}) | .resolved_by = $id | .open_in = null)' |
+        nsit_json_write "$root" "$fl"
+    fi
+    if [ "$replaced" != "[]" ]; then
+      # take the replaced lines out of CLAUDE.md; the new rule takes their place in the managed block
+      jq -R -s -j --argjson ls "$replaced" \
+        'split("\n") | to_entries | map(select((.key + 1) as $n | .value as $v | any($ls[]; .line == $n and .raw == $v) | not) | .value) | join("\n")' \
+        "$md" | nsit_write_if_changed "$md"
+    fi
     nsit_render "$root"
     nsit_jq -r --arg id "$id" 'include "render"; .rules[] | select(.id == $id) | announce' "$store"
+    # print the stored copy: it has been through redaction
+    jq -r --arg id "$id" --argjson ls "$replaced" '.rules[] | select(.id == $id) | (.replaced_lines // []) | to_entries[]
+      | "It replaces line \($ls[.key].line) of \(.value.file), which said: \"\(.value.text | sub("^\\s*([-*+]|[0-9]+[.)])\\s+"; ""))\" (taken out)."' "$store"
   elif [ "$(jq -r 'has("similar")' <<<"$result")" = "true" ]; then
-    jq -r '"Not saved: this looks like a rule that already exists, or its opposite.",
-           (.similar[] | "  \(.id) (\(.score * 100 | floor)% similar): \(.text)"),
-           "If the new rule replaces or contradicts it, run the same command again with --supersedes \(.similar[0].id).",
+    nsit_jq -r --rawfile envtext <(nsit_env_text "$root") 'include "redact";
+           "Not saved: this looks like a rule that already exists, or its opposite.",
+           (.similar[] | "  \(.id) (\(.score * 100 | floor)% similar): \(.text | redact($envtext))"),
+           "If the new rule replaces or contradicts it, run the same command again with --supersedes \(.similar[0].id)"
+             + (if (.similar[0].id | startswith("R")) then "." else " (that line is taken out of CLAUDE.md and the new rule takes its place)." end),
            "If it really is a different rule, add --force."' <<<"$result"
     exit 3
   else
@@ -167,6 +240,33 @@ cmd_forget() {
   nsit_jq -r --arg id "$id" '.rules[] | select(.id == $id) | "Forgot \(.id): \(.text)\nIt is no longer in CLAUDE.md or .claude/rules; .claude/nsit/rules.json keeps it as retired, for the record."' "$store"
 }
 
+cmd_check() {
+  local root notes
+  root="$(nsit_root_from_cli)"
+  [ -f "$(nsit_store "$root")" ] && nsit_lock "$root"
+  notes="$(nsit_check "$root" check)" || die "could not check the rules"
+  [ -f "$(nsit_store "$root")" ] && nsit_render "$root"
+  nsit_jq -r 'include "hooks"; notes_text | if . == "" then "Nothing has ended or gone stale." else . end' <<<"$notes"
+}
+
+cmd_tidy() {
+  local root store
+  root="$(nsit_root_from_cli)"; store="$(nsit_store "$root")"
+  [ -f "$store" ] || { echo "No rules remembered yet."; return 0; }
+  nsit_jq -r 'include "store"; include "render";
+    . as $s | similar_pairs as $p
+    | [$s.rules[] | select(.status == "active" and .stale)] as $st
+    | if ($p | length) == 0 and ($st | length) == 0 then "Nothing to tidy: no look-alike or stale rules."
+      else
+        ( (if ($p | length) > 0 then "Look-alike rules (merge each pair into one rule with --supersedes):" else empty end),
+          ($p[] | . as $x
+            | "  \($x.a) and \($x.b) (\($x.score * 100 | floor)% alike)",
+              ($s.rules[] | select(.id == $x.a or .id == $x.b) | "    \(.id): \(.text)")),
+          (if ($st | length) > 0 then "Possibly stale (something they depend on is gone):" else empty end),
+          ($st[] | "  \(.id): \(.text) (missing: \(.stale.missing | join(", ")))") )
+      end' "$store"
+}
+
 cmd_render() {
   local root; root="$(nsit_root_from_cli)"
   [ -f "$(nsit_store "$root")" ] || { echo "No rules remembered yet."; return 0; }
@@ -178,6 +278,8 @@ case "${1:-}" in
   list|ls) shift; cmd_list "$@" ;;
   show|why) shift; cmd_show "$@" ;;
   forget|rm) shift; cmd_forget "$@" ;;
+  check) shift; cmd_check "$@" ;;
+  tidy) shift; cmd_tidy "$@" ;;
   render) shift; cmd_render "$@" ;;
   ""|-h|--help|help) usage ;;
   *) die "unknown command $1 (see: nsit --help)" ;;

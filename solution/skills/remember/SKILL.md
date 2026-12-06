@@ -1,6 +1,6 @@
 ---
 name: remember
-description: Save a project decision, convention, constraint or correction as a remembered rule, with who said it, when, why, where it applies and when it ends. Use it right away, without asking first, whenever the user says something like "from now on...", "always/never...", "don't...", "we use X because...", "leave X alone until...", "remember that...", or corrects how you did something.
+description: Save a project decision, convention, constraint, correction or lesson from a failure as a remembered rule, with who said it, when, why, where it applies and when it ends. Use it right away, without asking first, whenever the user says something like "from now on...", "always/never...", "don't...", "we use X because...", "leave X alone until...", "when you release...", "remember that...", or corrects how you did something; and after a failed command once you have found how the project really works.
 argument-hint: "[what to remember]"
 ---
 
@@ -20,8 +20,12 @@ If this skill was invoked with arguments, the rule to remember is: $ARGUMENTS
 
 ## 2. Say where it applies
 
-- Tied to a folder or kind of file: add `--path` with a glob relative to the project root, e.g. `--path "src/api/**"` or `--path "**/*.test.ts"`. The rule is then shown to you only when you read or change matching files.
-- Project-wide: no `--path`. The rule goes into CLAUDE.md.
+Pick the narrowest scope that fits what the user said. A scoped rule stays out of CLAUDE.md and is shown only where it applies.
+
+- A folder or kind of file: `--path "src/api/**"` or `--path "**/*.test.ts"`. Shown when you read, search or change matching files.
+- A task: `--task release` (repeatable: `--task release --task deploy`). Shown when the user's message mentions that task. Use one-word task names the user would say: release, deploy, migration, onboarding, review.
+- A moment, before a kind of command: `--command '^git commit'` or `--command '^(pnpm|npm) run migrate'`. Shown every time a matching command is about to run. Use it for "before you commit...", "whenever you run migrations...".
+- Project-wide: none of these. The rule goes into CLAUDE.md.
 
 ## 3. Say when it ends
 
@@ -65,6 +69,25 @@ nsit add --text "Use pnpm, not npm." --reason "the lockfile is pnpm-lock.yaml" \
 - If the user corrects a saved rule ("no, only in src/api"), save the corrected version with `--supersedes <id>`.
 - If the user says "forget R7", run `nsit forget R7`.
 
+## 5b. Replace, don't contradict
+
+`nsit` also compares the new rule with the hand-written lines of CLAUDE.md. If it reports a line such as `CLAUDE.md:12` that the new rule updates or contradicts ("Use npm" when the user now says pnpm), run the command again with `--supersedes CLAUDE.md:12`. That line is taken out of CLAUDE.md and the new rule takes its place. Never leave both.
+
+## 5c. Lessons from failures
+
+When a command failed and you then found how the project really works (the right command, a setup step, a service to start, an env var that must be set), save it as a fact:
+
+```bash
+nsit add --fixes "npm test" --text "Start the database first (docker compose up -d), then run npm test" \
+  --reason "tests need Postgres on port 5432; without it they fail with ECONNREFUSED"
+```
+
+`--fixes` takes the command that failed; it makes the rule a fact learned from a failure, shows it whenever that command is about to run, and lists it in CLAUDE.md under "How this project really works". Name env vars, never their values. Don't save typos or one-off mistakes.
+
+## 5d. Stale and ended rules
+
+At session start you may be told a rule ended, a rule may be stale (a file or script it depends on is gone), or a CLAUDE.md line points at something that no longer exists. Tell the user in a line. For a stale rule, ask whether to update it (`--supersedes`) or forget it. For a stale CLAUDE.md line, offer to correct it, and change it only if they agree. `nsit tidy` lists look-alike rules to merge.
+
 ## 6. Tell the user
 
 Show the announcement `nsit` prints as it is, as its own short block. For example:
@@ -75,4 +98,4 @@ Show the announcement `nsit` prints as it is, as its own short block. For exampl
 
 Then carry on with what the user asked for.
 
-Other commands: `nsit list` (active rules), `nsit show R7` (who, when, why, history), `nsit --help`.
+Other commands: `nsit list` (active rules), `nsit show R7` (who, when, why, history), `nsit tidy` (look-alike and stale rules), `nsit check` (end rules whose condition is met now), `nsit --help`.

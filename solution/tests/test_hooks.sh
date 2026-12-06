@@ -48,7 +48,9 @@ assert_eq "remind mode never denies" "$(jq -r '.hookSpecificOutput.permissionDec
 assert_eq "edit elsewhere untouched" "$(edit_call "$P/src/new.ts")" ""
 out="$(bash_call 'rm -rf src/legacy/old')"
 assert_contains "bash write to scoped path reminded" "$out" "R3"
-assert_eq "bash read of scoped path untouched" "$(bash_call 'cat src/legacy/a.ts')" ""
+out="$(bash_call 'cat src/legacy/a.ts')"
+assert_contains "bash read of scoped path shows the rule" "$(jq -r '.hookSpecificOutput.additionalContext' <<<"$out")" "Project rules for src/legacy/a.ts"
+assert_not_contains "bash read is not a slip" "$out" "breaks it"
 
 # path-scoped rules reach Claude when it reads a matching file, once per session
 "$NSIT" add --text "Prices in src/shop are integers in cents" --reason "float rounding bugs" --path "src/shop/**" >/dev/null
@@ -67,6 +69,33 @@ session compact >/dev/null
 assert_contains "after compaction it is shown again" "$(read_call "$P/src/shop/cart.js" s2)" "R4"
 assert_contains "bash write to scoped path shows rule" "$(jq -n --arg cwd "$P" '{tool_name: "Bash", tool_input: {command: "touch src/shop/new.js"}, cwd: $cwd, session_id: "s9"}' | CLAUDE_PROJECT_DIR="$P" bash "$RUN" pre-tool-use)" "R4"
 "$NSIT" forget R4 >/dev/null
+
+# task rules: shown when the prompt brings the task up, once per session
+prompt() { jq -n --arg p "$1" --arg sid "${2:-t1}" '{hook_event_name: "UserPromptSubmit", prompt: $p, session_id: $sid}' | CLAUDE_PROJECT_DIR="$P" bash "$RUN" user-prompt-submit; }
+"$NSIT" add --text "Bump the version in package.json and tag it" --task release --task "deploy" >/dev/null   # R5
+out="$(prompt "Can you prepare the Release for Friday?")"
+assert_contains "task rule shown for its task" "$(jq -r '.hookSpecificOutput.additionalContext' <<<"$out")" "[task: release, deploy] Bump the version"
+assert_eq "task rule shown once per session" "$(prompt "release it now")" ""
+assert_contains "deploy matches too, new session" "$(prompt "deploying to staging" t2)" "R5"
+assert_eq "other prompt untouched" "$(prompt "fix the cart total bug" t3)" ""
+assert_eq "word inside another word ignored" "$(prompt "check the prerelease notes" t4)" ""
+assert_not_contains "task rule not in CLAUDE.md" "$(cat CLAUDE.md)" "Bump the version"
+assert_contains "session start names task rules" "$(session startup)" "Task rules: release/deploy (R5)"
+
+# moment rules: shown every time a matching command runs
+"$NSIT" add --text "Run the linter before committing" --command '^git commit' >/dev/null   # R6
+out="$(bash_call 'git add -A && git commit -m wip')"
+assert_contains "moment rule before commit" "$(jq -r '.hookSpecificOutput.additionalContext' <<<"$out")" "Project rules for this command"
+assert_contains "moment rule each time" "$(bash_call 'git commit -m again')" "R6"
+assert_eq "moment rule not on other commands" "$(bash_call 'git status')" ""
+assert_eq "moment rule never denies" "$(bash_call 'git commit -m x' | jq -r '.hookSpecificOutput.permissionDecision // "none"')" "none"
+
+# Grep and Glob into a scoped folder
+grep_call() { jq -n --arg p "$1" --arg cwd "$P" --arg t "$2" '{tool_name: $t, tool_input: {pattern: "x", path: $p}, cwd: $cwd, session_id: "g1"}' | CLAUDE_PROJECT_DIR="$P" bash "$RUN" pre-tool-use; }
+assert_contains "grep in scoped folder shows rule" "$(grep_call "$P/src/legacy" Grep)" "R3"
+assert_contains "glob in scoped folder shows rule" "$(jq -n --arg cwd "$P" '{tool_name: "Glob", tool_input: {pattern: "*.ts", path: "src/legacy"}, cwd: $cwd, session_id: "g2"}' | CLAUDE_PROJECT_DIR="$P" bash "$RUN" pre-tool-use)" "R3"
+assert_eq "grep elsewhere untouched" "$(grep_call "$P/src/other" Grep)" ""
+"$NSIT" forget R5 >/dev/null; "$NSIT" forget R6 >/dev/null
 
 # session start with rules
 out="$(session startup)"

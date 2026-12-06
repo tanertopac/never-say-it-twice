@@ -96,6 +96,34 @@ def write_targets:
         else empty end ) )
   | select(. != "" and . != "-" and (test("^[0-9]+$") | not) and (startswith("/dev/") | not));
 
+# Every path-like argument a command touches, read or write (for showing scoped rules, not for blocking).
+def touched_paths:
+  (.redirs[], (.argv[1:][] | select(startswith("-") | not) | sub("^[A-Za-z_]+="; "")))
+  | select(. != "" and . != "-" and (test("^[0-9]+$") | not) and (startswith("/dev/") | not) and (test("://") | not));
+
+# A short signature for one simple command: "npm test", "npm run build", "pytest", "make lint".
+def _pm: IN("npm", "pnpm", "yarn", "bun", "npx", "pnpx", "bunx", "uv", "poetry", "pipenv", "cargo", "go", "mix", "bundle", "dotnet", "gradle", "./gradlew", "mvn");
+def _sig1:
+  .argv as $a
+  | [$a[1:][] | select((startswith("-") or test("[/=]") or test("\\.[A-Za-z0-9]+$")) | not)] as $words
+  | [$a[0]] + (if ($a[0] | _pm) and (($words[0] // "") | IN("run", "exec", "x", "dlx", "test", "run-script")) then $words[:2] else $words[:1] end)
+  | join(" ");
+
+# Commands whose failure says nothing about how the project works (lookups, searches, probes).
+def noise_sig:
+  (split(" ")) as $w
+  | ($w[0] | IN("ls", "cat", "head", "tail", "less", "grep", "egrep", "rg", "ag", "find", "fd", "test", "[", "which", "command",
+                "type", "diff", "cmp", "stat", "file", "wc", "kill", "pkill", "pgrep", "ps", "lsof", "jq", "sed", "awk", "nsit", "tee", "sort", "uniq", "cut", "tr", "xargs"))
+  or ($w[0] == "git" and (($w[1] // "") | IN("status", "diff", "log", "show", "grep", "rev-parse", "ls-files", "cat-file", "branch", "remote", "describe", "merge-base", "show-ref", "symbolic-ref", "config", "tag")));
+
+# The signature of a command line: its last meaningful command ("cat x; npm test" -> "npm test"),
+# to recognise the same command failing again. Null for setup-only lines (cd, export, ...).
+def command_sig:
+  [ simple_commands
+    | select((.argv | length) > 0 and (.argv[0] | IN("cd", "pushd", "popd", "export", "set", "source", ".", "true", "echo", "printf", "sleep") | not))
+    | _sig1 ] as $all
+  | ([$all[] | select(noise_sig | not)] | last) // ($all | last);
+
 # Paths
 
 def _unprivate: sub("^/private/(?<d>tmp|var)/"; "/\(.d)/");

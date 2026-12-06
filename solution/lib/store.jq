@@ -68,6 +68,27 @@ def similar_rules($text):
     | {id, text, score: similarity(.text; $text)} | select(.score >= 0.5) ]
   | sort_by(-.score);
 
+# Hand-written instruction lines of a CLAUDE.md (outside our block and code fences): [{id: "CLAUDE.md:7", line, text}]
+def md_lines($file):
+  split("\n") | to_entries
+  | reduce .[] as $l ({skip: false, fence: false, out: []};
+      ($l.value) as $t
+      | if ($t | test("<!-- nsit:begin")) then .skip = true
+        elif ($t | test("<!-- nsit:end")) then .skip = false
+        elif ($t | test("^\\s*(```|~~~)")) then .fence = (.fence | not)
+        elif .skip or .fence then .
+        elif ($t | test("^\\s*(#|<!--|\\||$)")) then .
+        else .out += [{id: "\($file):\($l.key + 1)", file: $file, line: ($l.key + 1), raw: $t,
+                       text: ($t | sub("^\\s*([-*+]|[0-9]+[.)])\\s+"; "") | sub("\\s+$"; ""))}] end)
+  | [.out[] | select((.text | [scan("[A-Za-z0-9]+")] | length) >= 3)];
+
+# Active rules, and hand-written CLAUDE.md lines, that look like the same rule or its opposite.
+def similar_with_md($text; $md):
+  similar_rules($text)
+  + [ ($md.text // "") | md_lines($md.file // "CLAUDE.md")[]
+      | {id, text, score: similarity(.text; $text)} | select(.score >= 0.5) ]
+  | sort_by(-.score);
+
 def _check_args($a):
   if (($a.text // "") | test("^\\s*$")) then error("a rule needs text: nsit add --text \"...\"")
   elif ($a.kind // "instruction") | IN("instruction", "prohibition", "fact") | not then
@@ -77,8 +98,8 @@ def _check_args($a):
   elif any($a.guessed[]; IN("reason", "expires") | not) then
     error("--guessed takes reason or expires")
   else
-    reduce $a.block_commands[] as $p (null;
-      (try ("" | test($p)) catch error("--block-command is not a valid regex: \($p)")) | null)
+    reduce ($a.block_commands[], $a.commands[]) as $p (null;
+      (try ("" | test($p)) catch error("--block-command or --command is not a valid regex: \($p)")) | null)
     | $a
   end;
 
@@ -99,29 +120,36 @@ def new_rule($a; $id; $now_iso; $now):
     id: $id,
     text: ($a.text | sub("^\\s+"; "") | sub("\\s+$"; "")),
     kind: ($a.kind // (if (($a.block_commands | length) + ($a.block_paths | length)) > 0 then "prohibition" else "instruction" end)),
-    scope: {paths: $a.paths, tasks: $a.tasks, commands: $a.commands},
+    scope: {paths: $a.paths, tasks: [$a.tasks[] | ascii_downcase | sub("^\\s+"; "") | sub("\\s+$"; "")], commands: $a.commands},
     enforce: _enforce($a),
     reason: $a.reason,
     author: $a.author,
     created: $now_iso,
     source: {type: ($a.source // "prompt"), quote: $a.quote},
-    expires: [$a.expires[] | parse_expiry($now)],
+    expires: [$a.expires[] | if type == "object" then (_normalize_expiry($now) | _check_expiry) else parse_expiry($now) end],
     anchors: $a.anchors,
     status: "active",
     status_reason: null,
     supersedes: $a.supersedes,
+    replaced_lines: [($a.replaced_lines // [])[] | {file, text: .raw}],
     superseded_by: null,
     guessed: $a.guessed
   };
 
-def add_rule($a; $now_iso; $now):
+# Pairs of active rules that look like duplicates or contradictions: [{a, b, score}]
+def similar_pairs:
+  [.rules[] | select(.status == "active")] as $act
+  | [ range(0; $act | length) as $i | range($i + 1; $act | length) as $j
+      | {a: $act[$i].id, b: $act[$j].id, score: similarity($act[$i].text; $act[$j].text)} | select(.score >= 0.5) ];
+
+def add_rule($a; $now_iso; $now; $md):
   . as $s
   | ($a | _check_args($a)) as $a
   | ([$a.supersedes[] | select(. as $id | any($s.rules[]; .id == $id and .status == "active") | not)]) as $missing
   | if ($missing | length) > 0 then
       {ok: false, error: "can't replace \($missing | join(", ")): no active rule with that id (see: nsit list)"}
     else
-      [similar_rules($a.text)[] | select(.id | IN($a.supersedes[]) | not)] as $sim
+      [similar_with_md($a.text; $md)[] | select(.id | IN($a.supersedes[], ($a.replaced_lines // [])[].id) | not)] as $sim
       | if ($sim | length) > 0 and ($a.force | not) then {ok: false, similar: $sim}
         else
           "R\($s.next_id)" as $id

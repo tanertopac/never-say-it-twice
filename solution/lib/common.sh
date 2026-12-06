@@ -6,6 +6,7 @@ NSIT_HOME="$(dirname "$NSIT_LIB")"
 NSIT_LOCKED=""
 
 nsit_jq() { jq -L "$NSIT_LIB" "$@"; }
+NSIT_ROOT=""
 
 nsit_now_iso() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 nsit_now_epoch() { date -u +%s; }
@@ -83,6 +84,19 @@ nsit_store_write() {
   fi
 }
 
+# stdin: JSON. Redacts every string, then replaces $2 (a file under the project) atomically.
+# Used for per-machine state that still persists, like the failure log.
+nsit_json_write() {
+  local root="$1" dest="$2" tmp
+  mkdir -p "$(dirname "$dest")" || return 1
+  tmp="$(mktemp "$root/.claude/nsit/.tmp.XXXXXX")" || return 1
+  if nsit_jq --rawfile envtext <(nsit_env_text "$root") 'include "redact"; redact_all($envtext)' > "$tmp"; then
+    mv "$tmp" "$dest"
+  else
+    rm -f "$tmp"; return 1
+  fi
+}
+
 # Write stdin to a file only if the content changed.
 nsit_write_if_changed() {
   local dest="$1" tmp
@@ -126,3 +140,5 @@ nsit_render() {
   fi
   return 0
 }
+
+. "$NSIT_LIB/check.sh"

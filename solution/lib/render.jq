@@ -55,17 +55,32 @@ def rule_meta:
     (lasts | select(. != "")) ]
   | join(" · ");
 
-def rule_line: "- \(.text | _nodot). (\(rule_meta))";
+def _anchor_text: if startswith("script:") then "the \(ltrimstr("script:")) script" elif startswith("make:") then "the make target \(ltrimstr("make:"))" else . end;
+
+def _stale_note: if .stale then " · may be stale: \([.stale.missing[] | _anchor_text] | join(", ")) no longer exists" else "" end;
+
+def rule_line: "- \(.text | _nodot). (\(rule_meta)\(_stale_note))";
 
 # The managed block for CLAUDE.md, or "" when there are no global rules.
+def _idnum: .id | ltrimstr("R") | tonumber? // 0;
+
+# Global rules, one line per distinct text (the newest wins), in the order they were made.
+def _global_rules:
+  [active_rules[] | select(is_global)]
+  | group_by(.text | ascii_downcase | gsub("[^a-z0-9]+"; ""))
+  | map(max_by(_idnum)) | sort_by(_idnum);
+
 def claude_block:
-  [active_rules[] | select(is_global)] as $g
+  _global_rules as $g
+  | ($g | map(select(.kind != "fact"))) as $rules
+  | ($g | map(select(.kind == "fact"))) as $facts
   | if ($g | length) == 0 then ""
     else
       "<!-- nsit:begin (managed by the never-say-it-twice plugin from .claude/nsit/rules.json; change rules through it, not here) -->\n"
-      + "## Remembered project rules\n\n"
-      + ([$g[] | rule_line] | join("\n"))
-      + "\n<!-- nsit:end -->\n"
+      + "## Remembered project rules\n"
+      + (if ($rules | length) > 0 then "\n" + ([$rules[] | rule_line] | join("\n")) + "\n" else "" end)
+      + (if ($facts | length) > 0 then "\n### How this project really works (learned from failures)\n\n" + ([$facts[] | rule_line] | join("\n")) + "\n" else "" end)
+      + "<!-- nsit:end -->\n"
     end;
 
 # Put the block into CLAUDE.md text, replacing an old block, keeping everything else.
@@ -99,7 +114,7 @@ def announce:
 
 def list_line:
   .id as $id
-  | [ (if .status != "active" then "[\(.status)]" else empty end),
+  | [ (if .status != "active" then "[\(.status)]" elif .stale then "[stale?]" else empty end),
     .text,
     "(" + ([ (.author // "user"), (.created // "")[:10],
              (if ((.scope.paths // []) | length) > 0 then "paths: " + (.scope.paths | join(", ")) else empty end),
@@ -124,6 +139,10 @@ def show_rule($viol):
         + (if .enforce.alternative then "; instead: \(.enforce.alternative)" else "" end)
         + "; broken \($viol[.id].count // 0) time(s)" else empty end),
     (lasts | select(. != "") | "  lasts:      " + .),
+    (if ((.anchors // []) | length) > 0 then "  depends on: " + (.anchors | join(", ")) else empty end),
+    (if .stale then "  STALE:      \([.stale.missing[] | _anchor_text] | join(", ")) no longer exists (since \(.stale.since[:10]))" else empty end),
+    (if .ended then "  ended:      \(.ended[:10])" else empty end),
     (if ((.supersedes // []) | length) > 0 then "  replaces:   " + (.supersedes | join(", ")) else empty end),
+    ((.replaced_lines // [])[] | "  replaced:   a line of \(.file // "CLAUDE.md"): \(.text)"),
     (if .superseded_by then "  replaced by: \(.superseded_by)" else empty end) ]
   | join("\n");
