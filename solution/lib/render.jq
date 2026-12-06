@@ -3,8 +3,15 @@
 
 def active_rules: [.rules[] | select(.status == "active")];
 
+# The session a "for this session only" rule belongs to, or null (any other rule, or an old session rule).
+def session_of: first((.expires // [])[] | select(.type == "session") | .value | select(. != null and . != "")) // null;
+
+# Does the rule apply in session $sid? Session rules only in their own session.
+def in_session($sid): session_of as $s | $s == null or $s == $sid;
+
 def is_global:
-  ((.scope.paths // []) | length) == 0
+  session_of == null
+  and ((.scope.paths // []) | length) == 0
   and ((.scope.tasks // []) | length) == 0
   and ((.scope.commands // []) | length) == 0;
 
@@ -144,5 +151,6 @@ def show_rule($viol):
     (if .ended then "  ended:      \(.ended[:10])" else empty end),
     (if ((.supersedes // []) | length) > 0 then "  replaces:   " + (.supersedes | join(", ")) else empty end),
     ((.replaced_lines // [])[] | "  replaced:   a line of \(.file // "CLAUDE.md"): \(.text)"),
-    (if .superseded_by then "  replaced by: \(.superseded_by)" else empty end) ]
+    (if .superseded_by then "  replaced by: \(.superseded_by)" else empty end),
+    ((.moves // [])[] | "  moved:      \(.from) -> \(.to) on \(.at[:10]) (\(.why))") ]
   | join("\n");

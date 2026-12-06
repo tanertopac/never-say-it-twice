@@ -33,7 +33,7 @@ Add `--expires` when the user names an end, or when the rule plainly can't be fo
 
 | The user says | Use |
 |---|---|
-| "for today", "for now, in this session" | `session` |
+| "for this session only", "for today", "for now" | `session` (save it too, see below) |
 | "this week", "for a few days" | `ttl_days:7` (or the number they imply) |
 | "until the 20th", "until the end of the sprint" | `date:2026-12-20` |
 | "until the redesign branch is merged" | `branch_merged:feature/redesign` (add `@main` for another target) |
@@ -46,6 +46,8 @@ Add `--expires` when the user names an end, or when the rule plainly can't be fo
 | "until the old folder is gone" | `path_missing:src/legacy/` |
 | "until the feature flag is removed" | `'{"type":"file_lacks","file":"config/flags.json","pattern":"newCheckout"}'` |
 | "until the tag exists and the old folder is gone" | `'{"type":"all","of":[{"type":"tag_exists","value":"v2.*"},{"type":"path_missing","value":"src/legacy/"}]}'` |
+
+Save session-only instructions as well, with `--expires session`; don't just keep them in mind. The rule is tied to this session: it's still there after compaction and after `--resume`, it's enforced if it forbids something, other sessions never see it, and it ends when this session is cleared or abandoned. It never goes into CLAUDE.md.
 
 ## 4. Enforce it, when it forbids an action
 
@@ -85,6 +87,8 @@ nsit add --fixes "npm test" --text "Start the database first (docker compose up 
 `--fixes` takes the command that failed; it makes the rule a fact learned from a failure, shows it whenever that command is about to run, and lists it in CLAUDE.md under "How this project really works". Name env vars, never their values. Don't save typos or one-off mistakes.
 
 ## 5d. Stale and ended rules
+
+Rules follow folders and files that move: after an `mv` or `git mv`, and at session start for moves git can see, the plugin rewrites the rules that pointed there and tells you. Pass that on to the user in one line. If a folder moved in a way the plugin couldn't follow (it was split, or replaced), move the rule yourself with `nsit move <old> <new>` once the user confirms where it belongs.
 
 At session start you may be told a rule ended, a rule may be stale (a file or script it depends on is gone), or a CLAUDE.md line points at something that no longer exists. Tell the user in a line. For a stale rule, ask whether to update it (`--supersedes`) or forget it. For a stale CLAUDE.md line, offer to correct it, and change it only if they agree. `nsit tidy` lists look-alike rules to merge.
 

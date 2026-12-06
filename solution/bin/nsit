@@ -12,6 +12,8 @@ nsit: remembered project rules (never-say-it-twice)
   nsit show <id>                      everything about one rule: who, when, why, scope, history
   nsit forget <id> [--reason "..."]   stop using a rule (kept in the store as retired)
   nsit tidy                           look-alike rules to merge, and stale ones
+  nsit move <old> <new>               rules that point at a moved folder or file follow it (done on its own
+                                      for mv / git mv, and for moves git can see at session start)
   nsit check                          end rules whose condition is met, flag stale ones and stale CLAUDE.md lines
   nsit render                         regenerate CLAUDE.md's block and .claude/rules/nsit/
 
@@ -123,6 +125,11 @@ cmd_add() {
     res="$(nsit_jq -r 'include "expiry"; check_leaves | leaves_rows' <<<"$pre" | nsit_eval_leaves add)"
     met="$(nsit_jq -r --argjson res "$res" 'include "render"; include "expiry"; .rules[0] | ended_by($res) | select(. != null) | "until " + expiry_clause' <<<"$pre")"
     [ -z "$met" ] || die "the end condition \"$met\" is already met, so the rule would end at once. Check the condition, or add --force to save it anyway."
+  fi
+  # "for this session only": tie the rule to this session, so other sessions don't see it and
+  # starting another session doesn't end it (NSIT_SESSION_ID is exported by the SessionStart hook)
+  if [ -n "${NSIT_SESSION_ID:-}" ]; then
+    parsed="$(jq -c --arg sid "$NSIT_SESSION_ID" 'map(if .type == "session" and ((.value // "") == "") then .value = $sid else . end)' <<<"$parsed")"
   fi
   expires="$parsed"
 
@@ -267,6 +274,29 @@ cmd_tidy() {
       end' "$store"
 }
 
+cmd_move() {
+  local root from="" to="" why="" moved
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --reason) why="$2"; shift ;;
+      --*) die "unknown option $1" ;;
+      *) if [ -z "$from" ]; then from="$1"; else to="$1"; fi ;;
+    esac
+    shift || die "option needs a value"
+  done
+  [ -n "$from" ] && [ -n "$to" ] || die "usage: nsit move <old path> <new path> [--reason \"...\"]"
+  root="$(nsit_root_from_cli)"
+  [ -f "$(nsit_store "$root")" ] || die "no rules remembered yet"
+  from="$(norm_glob "$from" "$root")"; from="${from%/\*\*}"
+  to="$(norm_glob "$to" "$root")"; to="${to%/\*\*}"
+  nsit_path_exists "$to" || printf 'nsit: note: %s does not exist (yet)\n' "$to" >&2
+  nsit_lock "$root"
+  moved="$(nsit_apply_move "$root" "$from" "$to" "${why:-moved by hand: nsit move}")"
+  nsit_render "$root"
+  nsit_jq -r --argjson m "$moved" -n 'include "hooks";
+    if ($m | length) == 0 then "No active rule points at that path." else $m[] | moved_line end'
+}
+
 cmd_render() {
   local root; root="$(nsit_root_from_cli)"
   [ -f "$(nsit_store "$root")" ] || { echo "No rules remembered yet."; return 0; }
@@ -280,6 +310,7 @@ case "${1:-}" in
   forget|rm) shift; cmd_forget "$@" ;;
   check) shift; cmd_check "$@" ;;
   tidy) shift; cmd_tidy "$@" ;;
+  move|mv) shift; cmd_move "$@" ;;
   render) shift; cmd_render "$@" ;;
   ""|-h|--help|help) usage ;;
   *) die "unknown command $1 (see: nsit --help)" ;;

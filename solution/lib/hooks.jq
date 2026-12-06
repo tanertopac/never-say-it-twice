@@ -7,6 +7,7 @@ include "store";
 
 def _protocol($cli; $root):
   "When the user states a decision, convention, constraint or correction, even in passing (\"from now on...\", \"always/never...\", \"don't...\", \"we use X because...\", \"leave X alone until...\"), save it right away with the remember skill, without asking first, and show the user the announcement nsit prints. "
+  + "Save session-only instructions too, with --expires session: they're tied to this session, survive compaction and resume, and stay out of CLAUDE.md. "
   + "Scope a rule to where it applies (a folder, a task, or a moment before a command) so it stays out of CLAUDE.md otherwise. "
   + "After a failed command, once you find how the project really works, save it as a fact with --fixes \"<failed command>\". "
   + "If the user says \"forget R7\", run `nsit forget R7`. To change a rule, save the corrected one with `--supersedes R7`; to update a hand-written CLAUDE.md line, use `--supersedes CLAUDE.md:<line>`. "
@@ -14,8 +15,11 @@ def _protocol($cli; $root):
   + "`nsit` is on your PATH; if it isn't found, use \"\($cli)\". The project root is \($root).";
 
 # What changed since the last session: {ended, stale, docs} from nsit_check -> plain lines, or "".
+def moved_line: "\(.id) now applies to \(.paths | join(", ")): \(.from)/ was moved to \(.to)/. The rule: \(.text | sub("[.]+$"; ""))";
+
 def notes_text:
-  [ (.ended[]? | "- \(.id) has ended (\(.why)): \(.text | sub("[.]+$"; "")). It is no longer in CLAUDE.md and no longer enforced."),
+  [ (.moved[]? | "- " + moved_line + "."),
+    (.ended[]? | "- \(.id) has ended (\(.why)): \(.text | sub("[.]+$"; "")). It is no longer in CLAUDE.md and no longer enforced."),
     (.stale[]? | "- \(.id) may be stale: \(.missing | join(", ")) no longer exists. The rule: \(.text | sub("[.]+$"; ""))."),
     (.failures[]? | "- `\(.sig)` has failed \(.count) times here (last on \(.last): \(.error)), and no rule explains it yet."),
     (.docs[]? | "- \(.file) line \(.line) may be stale: it mentions "
@@ -25,14 +29,17 @@ def notes_text:
   | join("\n");
 
 def _notes_advice($n):
-  [ (if (($n.ended // []) | length) > 0 then "Tell the user in one line which rules ended and why." else empty end),
+  [ (if (($n.moved // []) | length) > 0 then "Tell the user in one line which rules followed a moved folder; if that's wrong they can say \"forget <id>\" or tell you the right place." else empty end),
+    (if (($n.ended // []) | length) > 0 then "Tell the user in one line which rules ended and why." else empty end),
     (if (($n.stale // []) | length) > 0 then "For a stale rule, ask the user whether to update it (save the corrected rule with --supersedes <id>) or forget it (nsit forget <id>)." else empty end),
     (if (($n.failures // []) | length) > 0 then "For a command that keeps failing, find out how this project runs it before using it, and save that as a fact (nsit add --kind fact --source failure --fixes \"<command>\" ...)." else empty end),
     (if (($n.docs // []) | length) > 0 then "For a stale CLAUDE.md line, point it out and offer to correct or remove that line; change it only if the user agrees." else empty end) ]
   | join(" ");
 
 def session_start_output($s; $root; $cli; $notes):
-  [$s.rules[]? | select(.status == "active")] as $act
+  .session_id as $sid
+  | [$s.rules[]? | select(.status == "active" and in_session($sid))] as $act
+  | [$act[] | select(session_of != null)] as $mine
   | ($act | map(select(is_global)) | length) as $global
   | ($act | map(select(((.scope.paths // []) | length) > 0)) | length) as $scoped
   | ($act | map(select(.enforce != null)) | length) as $enforced
@@ -49,6 +56,7 @@ def session_start_output($s; $root; $cli; $notes):
           + (if ($act | length) == 0 then "No rules are remembered yet. "
              else "Active now: \($act | length) rule(s): \($global) global, \($scoped) path-scoped, \($enforced) enforced. " end)
           + (if ($tasks | length) > 0 then "Task rules: \($tasks | join(", ")). " else "" end)
+          + (if ($mine | length) > 0 then "\n\nRules for this session only (kept out of CLAUDE.md; other sessions don't see them):\n" + ([$mine[] | rule_line] | join("\n")) else "" end)
           + (if $nt != "" then "\n\nSince the last session:\n" + $nt + "\n" + _notes_advice($notes) else "" end)
           + (if ($pairs | length) > 0 then "\n\nThese rules look alike (duplicates, or one contradicting the other): "
                + ([$pairs[] | "\(.a) and \(.b)"] | join("; "))
@@ -57,6 +65,7 @@ def session_start_output($s; $root; $cli; $notes):
       }
     }
   + ( [ (if ($act | length) > 0 then "\($act | length) remembered rule(s) active" else empty end),
+        (($notes.moved // [])[] | "\(.id) followed \(.from) -> \(.to)"),
         (($notes.ended // [])[] | "\(.id) ended (\(.why))"),
         (if (($notes.stale // []) | length) > 0 then "may be stale: " + ([$notes.stale[].id] | join(", ")) else empty end),
         (if (($notes.docs // []) | length) > 0 then "\($notes.docs | length) CLAUDE.md line(s) may be stale" else empty end),
@@ -136,6 +145,19 @@ def post_tool_success($f):
         end
     end;
 
+# Moves a Bash command makes: mv and git mv. Output: [{src, dest}] as project-relative paths;
+# the shell checks the disk to tell "renamed to dest" from "moved into dest/".
+def moves_in_command($root; $cwd):
+  [ (.tool_input.command // "") | simple_commands
+    | (if .argv[0] == "mv" then .argv[1:] elif .argv[0] == "git" and (.argv[1] // "") == "mv" then .argv[2:] else null end) as $args
+    | select($args != null)
+    | [$args[] | select(startswith("-") | not)] as $p
+    | select(($p | length) >= 2)
+    | ($p | last | rel_to($root; $cwd)) as $dest
+    | $p[:-1][] | rel_to($root; $cwd) as $src
+    | select($src != null and $dest != null and $src != "" and $dest != "")
+    | {src: $src, dest: $dest} ];
+
 # Before a command that has failed here before: a heads-up once per session.
 def failure_heads_up($f; $s; $seen):
   ((.tool_input.command // "") | command_sig) as $sig
@@ -176,7 +198,7 @@ def pre_tool_use($s; $v; $ctx; $root; $f):
      elif ($tool | IN("Grep", "Glob")) then [($in.tool_input.path // empty) | rel_to($root; $cwd) | select(. != null and . != "")]
      else $paths end | unique) as $touched
   | [ $s.rules[]?
-      | select(.status == "active" and .enforce != null)
+      | select(.status == "active" and .enforce != null and in_session($in.session_id))
       | select(any((.enforce.tools // [])[]; . == $tool))
       | . as $r
       | select(
@@ -187,13 +209,13 @@ def pre_tool_use($s; $v; $ctx; $root; $f):
   | [$hits[].id] as $hit_ids
   # path-scoped rules for the files this call touches, once per session (enforced hits already say it)
   | [ $s.rules[]?
-      | select(.status == "active" and ((.scope.paths // []) | length) > 0)
+      | select(.status == "active" and ((.scope.paths // []) | length) > 0 and in_session($in.session_id))
       | .id as $id
       | select(any($hit_ids[], $seen[]; . == $id) | not)
       | select(any(.scope.paths[] as $g | $touched[] | _in_scope($g); .)) ] as $scoped
   # moment rules: shown every time a matching command is about to run
   | [ $s.rules[]?
-      | select(.status == "active" and ((.scope.commands // []) | length) > 0 and $tool == "Bash")
+      | select(.status == "active" and ((.scope.commands // []) | length) > 0 and $tool == "Bash" and in_session($in.session_id))
       | .id as $id
       | select(any($hit_ids[]; . == $id) | not)
       | . as $r
@@ -249,7 +271,7 @@ def prompt_rules($s; $ctx):
   | ($in.prompt // "") as $p
   | _seen($ctx; $in) as $seen
   | [ $s.rules[]?
-      | select(.status == "active" and ((.scope.tasks // []) | length) > 0)
+      | select(.status == "active" and ((.scope.tasks // []) | length) > 0 and in_session($in.session_id))
       | .id as $id
       | select(any($seen[]; . == $id) | not)
       | select(any(.scope.tasks[]; . as $t | $p | test("(^|[^A-Za-z0-9])" + ($t | re_escape); "i"))) ] as $rules
@@ -258,7 +280,7 @@ def prompt_rules($s; $ctx):
   | [ (if ($forget | length) > 0 then
          "never-say-it-twice: the user asks to forget \($forget | join(", ")). Run `nsit forget <id>` for each (add --reason with their reason, if they gave one) and confirm in one line."
        elif $cue != null then
-         "never-say-it-twice: this message may state a decision, convention or correction (\"\($cue)\"). If it sets something that should hold beyond this task, save it now with the remember skill (who, why, where it applies, when it ends) and show the announcement, then carry on. If it is only about the task at hand, ignore this."
+         "never-say-it-twice: this message may state a decision, convention or correction (\"\($cue)\"). If it sets something that should hold beyond this one task, even only for this session (\"for this session only\", \"for today\": save those with --expires session), save it now with the remember skill (who, why, where it applies, when it ends) and show the announcement, then carry on. If it is only about the task at hand, ignore this."
        else empty end),
       (if ($rules | length) > 0 then
          "Project rules for this task (never-say-it-twice):\n" + ([$rules[] | "- [task: \(.scope.tasks | join(", "))] " + (rule_line | ltrimstr("- "))] | join("\n"))

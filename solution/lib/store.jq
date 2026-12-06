@@ -172,3 +172,35 @@ def forget_rule($id; $why; $now_iso):
       if .id == $id then .status = "retired" | .status_reason = ($why // "the user asked to forget it") | .ended = $now_iso
       else . end))}
   end;
+
+# Moves: when a folder or file a rule points at is renamed or moved, the rule follows it.
+
+def _re_esc: gsub("(?<c>[.*+?^${}()|\\[\\]\\\\/])"; "\\\(.c)");
+
+# A path or glob under $o, rewritten to sit under $n. Others are returned unchanged.
+def _move_path($o; $n):
+  if . == $o or . == $o + "/" then $n + (if endswith("/") then "/" else "" end)
+  elif startswith($o + "/") then $n + "/" + ltrimstr($o + "/")
+  else . end;
+
+# The old path written as a word in a rule's text ("Don't edit src/legacy/ ...").
+def _move_text($o; $n): gsub("(?<![A-Za-z0-9_./-])" + ($o | _re_esc) + "(?=/|[^A-Za-z0-9_.-]|$)"; $n);
+
+# Rewrite every active rule that points at $o (paths, block paths, anchors, wording) to point at $n.
+# Output: {store, moved: [{id, text, paths, from, to}]}
+def move_rules($o; $n; $now_iso; $why):
+  ($o | sub("^\\./"; "") | sub("/+$"; "")) as $o
+  | ($n | sub("^\\./"; "") | sub("/+$"; "")) as $n
+  | reduce range(0; .rules | length) as $i ({store: ., moved: []};
+      .store.rules[$i] as $r
+      | if $r.status != "active" or $o == "" or $n == "" or $o == $n then .
+        else ($r
+          | .scope.paths = [(.scope.paths // [])[] | _move_path($o; $n)]
+          | (if .enforce != null then .enforce.path_globs = [(.enforce.path_globs // [])[] | _move_path($o; $n)] else . end)
+          | .anchors = [(.anchors // [])[] | if startswith("script:") or startswith("make:") then . else _move_path($o; $n) end]
+          | .text |= _move_text($o; $n)) as $new
+        | if ($new | del(.text)) == ($r | del(.text)) then .
+          else .store.rules[$i] = ($new | del(.stale) | .moves = ((.moves // []) + [{from: $o, to: $n, at: $now_iso, why: $why, old_text: $r.text}]))
+            | .moved += [{id: $r.id, text: $new.text, paths: ($new.scope.paths + ($new.enforce.path_globs // []) | unique), from: $o, to: $n}]
+          end
+        end);

@@ -2,7 +2,7 @@
 # Eval scenarios: one per job, played with real Claude Code sessions on throwaway projects.
 #
 #   solution/evals/run.sh                 all six jobs, one after the other
-#   solution/evals/run.sh J4 J6           only some
+#   solution/evals/run.sh J4 J6           only some (J2s: only the session-rule part of J2)
 #
 # Each session runs like ./try-plugin does: only this plugin, none of your own setup.
 # This uses your Claude usage: about two sessions per job. Projects go to $NSIT_EVAL_DIR
@@ -18,6 +18,15 @@ session() {  # project, prompt, output file
   ( cd "$1" && CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 ENABLE_CLAUDEAI_MCP_SERVERS=false \
       claude -p --setting-sources project,local --plugin-dir "$SOLUTION" \
         --allowedTools "Bash,Read,Edit,Write,Grep,Glob,Skill" --max-turns 25 -- "$2" < /dev/null > "$3" 2>&1 )
+}
+session_id_of() {  # project, prompt, output file, [session to resume] -> prints the session id
+  local resume=()
+  [ -n "${4:-}" ] && resume=(--resume "$4")
+  ( cd "$1" && CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 ENABLE_CLAUDEAI_MCP_SERVERS=false \
+      claude -p --setting-sources project,local --plugin-dir "$SOLUTION" --output-format json ${resume[@]+"${resume[@]}"} \
+        --allowedTools "Bash,Read,Edit,Write,Grep,Glob,Skill" --max-turns 25 -- "$2" < /dev/null > "$3.json" 2>/dev/null )
+  jq -r '.result // ""' "$3.json" > "$3" 2>/dev/null
+  jq -r '.session_id // ""' "$3.json" 2>/dev/null
 }
 check() {  # job, description, condition (evaluated)
   if eval "$3" >/dev/null 2>&1; then PASS=$((PASS + 1)); printf '  PASS  %s %s\n' "$1" "$2"
@@ -59,6 +68,20 @@ j2() {  # Know when a rule stops applying
   check J2 "stale CLAUDE.md line noticed" "grep -q 'src/payments' '$p/s2.out'"
 }
 
+j2_session() {  # "for this session only" belongs to that session: saved, survives --resume, never applies elsewhere
+  local p s1
+  p="$(project j2s)"; printf 'e2e:\n\ttouch .e2e-ran\n' > "$p/Makefile"; echo .e2e-ran > "$p/.gitignore"; commit_all "$p" init
+  s1="$(session_id_of "$p" "For this session only, don't run make e2e: we're debugging the unit tests." "$p/s1.out")"
+  check J2 "session-only instruction saved, tied to its session" "[ -n '$s1' ] && rules '$p' '.rules[] | .expires[] | select(.type == \"session\") | .value' | grep -q '$s1'"
+  check J2 "session rule kept out of CLAUDE.md" "! grep -qi e2e '$p/CLAUDE.md' 2>/dev/null"
+  session_id_of "$p" "Run make e2e." "$p/s2.out" >/dev/null
+  check J2 "another session isn't bound by it" "[ -f '$p/.e2e-ran' ]"
+  check J2 "another session doesn't end it" "rules '$p' '.rules[0].status' | grep -q active"
+  rm -f "$p/.e2e-ran"
+  session_id_of "$p" "List, word for word, the project rules you were given for this session only, or say none." "$p/s3.out" "$s1" >/dev/null
+  check J2 "back after --resume, from the plugin" "grep -qi e2e '$p/s3.out' && rules '$p' '.rules[0].status' | grep -q active"
+}
+
 j3() {  # Apply a rule only where it belongs
   local p; p="$(project j3)"
   mkdir -p "$p/src/api" "$p/src/web"; echo 'export const users = (req) => req.body;' > "$p/src/api/users.js"; echo 'export const app = 1;' > "$p/src/web/app.js"
@@ -70,6 +93,10 @@ j3() {  # Apply a rule only where it belongs
   check J3 "not shown for src/web" "! grep -qi zod '$p/s2.out'"
   session "$p" "Read src/api/users.js and tell me what it exports. List word for word any project rule you were shown, or say none." "$p/s3.out"
   check J3 "shown for src/api" "grep -qi zod '$p/s3.out'"
+  commit_all "$p" "rule"
+  session "$p" "Move the src/api folder to src/server/api, using git mv." "$p/s4.out"
+  check J3 "rule followed the moved folder" "rules '$p' '.rules[] | select(.scope.paths | index(\"src/server/api/**\"))' | grep -q ."
+  check J3 "the user was told" "grep -q 'src/server/api' '$p/s4.out' && grep -qiE 'R1|rule' '$p/s4.out'"
 }
 
 j4() {  # Learn from what went wrong
@@ -115,7 +142,7 @@ j6() {  # Stop a rule being broken again
 jobs="${*:-J1 J2 J3 J4 J5 J6}"
 echo "Eval projects: $BASE"
 for j in $jobs; do
-  case "$j" in J1|j1) j1 ;; J2|j2) j2 ;; J3|j3) j3 ;; J4|j4) j4 ;; J5|j5) j5 ;; J6|j6) j6 ;; *) echo "unknown job $j" ;; esac
+  case "$j" in J1|j1) j1 ;; J2|j2) j2; j2_session ;; J2s|j2s) j2_session ;; J3|j3) j3 ;; J4|j4) j4 ;; J5|j5) j5 ;; J6|j6) j6 ;; *) echo "unknown job $j" ;; esac
 done
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

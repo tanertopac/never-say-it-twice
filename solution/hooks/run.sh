@@ -21,9 +21,15 @@ store="$(nsit_store "$root")"
 
 session_start() {
   # let the nsit CLI find this project from any folder Claude cd's into
+  local sid
+  sid="$(printf '%s' "$input" | jq -r '.session_id // ""' 2>/dev/null)"
   if [ -n "${CLAUDE_ENV_FILE:-}" ]; then
     printf 'export NSIT_PROJECT_DIR=%q\n' "$root" >> "$CLAUDE_ENV_FILE" 2>/dev/null
+    # "for this session only" rules are tied to this id
+    [ -n "$sid" ] && printf 'export NSIT_SESSION_ID=%q\n' "$sid" >> "$CLAUDE_ENV_FILE" 2>/dev/null
   fi
+  export NSIT_CUR_SESSION="$sid"
+  seen_session
   # a new session, or a compacted one, has not seen any path-scoped rule yet
   rm -f "$ctx" 2>/dev/null
   local source notes
@@ -50,6 +56,20 @@ session_start() {
 ctx="$root/.claude/nsit/local/context.json"
 fails="$root/.claude/nsit/local/failures.json"
 
+# When each session was last seen (per machine), so a session rule can end once its session is gone for good.
+seen_session() {
+  local sid file="$root/.claude/nsit/local/sessions.json" tmp
+  sid="$(printf '%s' "$input" | jq -r '.session_id // ""' 2>/dev/null)"
+  [ -n "$sid" ] && [ -d "$root/.claude/nsit" ] || return 0
+  mkdir -p "$root/.claude/nsit/local"
+  nsit_lock "$root"
+  tmp="$(mktemp "$root/.claude/nsit/.tmp.XXXXXX")"
+  (cat "$file" 2>/dev/null || echo '{}') |
+    jq --arg s "$sid" --arg now "$(nsit_now_iso)" '.[$s] = $now | to_entries | sort_by(.value) | .[-200:] | from_entries' > "$tmp" &&
+    mv "$tmp" "$file"
+  nsit_unlock
+}
+
 # Remember which scoped rules this session has been shown, so each is said once. $1: the hook's result.
 mark_shown() {
   local shown sid tmp
@@ -68,6 +88,7 @@ mark_shown() {
 
 user_prompt_submit() {
   local result
+  seen_session
   result="$(printf '%s' "$input" | nsit_jq -c \
     --slurpfile s <(cat "$store" 2>/dev/null || echo '{"rules":[]}') \
     --slurpfile c <(cat "$ctx" 2>/dev/null || echo '{}') \
@@ -123,14 +144,41 @@ post_tool_failure() {
   jq -c '.out // empty' <<<"$result"
 }
 
-# A command worked: if a related one failed earlier this session, suggest saving what worked.
+# A command worked. If it moved a folder or file that rules point at, the rules follow it.
+# If a related command failed earlier this session, suggest saving what worked.
 post_tool_use() {
-  [ -f "$fails" ] || return 0
+  local moved='[]' m src dest to out=""
+  if [ -f "$store" ]; then
+    while IFS="$US" read -r src dest; do
+      [ -n "$src" ] && [ ! -e "$root/$src" ] || continue
+      if [ -d "$root/$dest" ] && [ -e "$root/$dest/$(basename "$src")" ]; then to="${dest%/}/$(basename "$src")"
+      elif [ -e "$root/$dest" ]; then to="$dest"
+      else continue; fi
+      nsit_lock "$root"
+      m="$(nsit_apply_move "$root" "$src" "$to" "moved by: $(printf '%s' "$input" | jq -r '.tool_input.command // ""' | head -c 200)")"
+      [ "$m" != "[]" ] && nsit_render "$root"
+      nsit_unlock
+      moved="$(jq -c --argjson m "$m" '. + $m' <<<"$moved")"
+    done < <(printf '%s' "$input" | nsit_jq -r --arg root "$root" --arg us "$US" \
+               'include "hooks"; (.cwd // $root) as $cwd | moves_in_command($root; $cwd)[] | [.src, .dest] | join($us)' 2>/dev/null)
+    if [ "$moved" != "[]" ]; then
+      out="$(nsit_jq -c --argjson m "$moved" 'include "hooks";
+        {hookSpecificOutput: {hookEventName: "PostToolUse", additionalContext:
+           ("never-say-it-twice: rules followed the move.\n" + ([$m[] | "- " + moved_line] | join("\n"))
+            + "\nTell the user in one line; if a rule should not have moved, they can say \"forget <id>\" or tell you where it belongs.")},
+         systemMessage: ("never-say-it-twice: " + ([$m[] | "\(.id) now applies to \(.paths | join(", "))"] | join("; ")))}' -n)"
+    fi
+  fi
+  if [ ! -f "$fails" ]; then [ -n "$out" ] && printf '%s\n' "$out"; return 0; fi
   local result
   result="$(printf '%s' "$input" | nsit_jq -c \
     --slurpfile f "$fails" \
     'include "hooks"; post_tool_success($f[0])' 2>/dev/null)" || return 0
-  [ "$(jq -r '.close | length' <<<"$result")" = "0" ] && return 0
+  if [ "$(jq -r '.close | length' <<<"$result")" = "0" ]; then [ -n "$out" ] && printf '%s\n' "$out"; return 0; fi
+  if [ -n "$out" ]; then
+    # both: one reply with both messages
+    result="$(jq -c --argjson o "$out" '.out.hookSpecificOutput.additionalContext = ($o.hookSpecificOutput.additionalContext + "\n\n" + .out.hookSpecificOutput.additionalContext) | .out.systemMessage = $o.systemMessage' <<<"$result")"
+  fi
   nsit_lock "$root"
   jq --argjson c "$(jq -c '.close' <<<"$result")" 'reduce $c[] as $k (.; .[$k].open_in = null)' "$fails" | nsit_json_write "$root" "$fails"
   nsit_unlock

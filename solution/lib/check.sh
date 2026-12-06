@@ -63,13 +63,32 @@ nsit_has_make_target() {
 }
 nsit_path_exists() { local p="${1#./}"; p="${p%/}"; [ -n "$p" ] && compgen -G "$NSIT_ROOT/$p" >/dev/null; }
 
+# What a rule depends on is still there: the path exists, and a folder still holds at least one file
+# (git mv and plain moves leave empty folders behind).
+nsit_anchor_exists() {
+  local p="${1#./}"; p="${p%/}"
+  nsit_path_exists "$p" || return 1
+  [ -d "$NSIT_ROOT/$p" ] || return 0
+  find "$NSIT_ROOT/$p" -type f -print 2>/dev/null | head -n 1 | grep -q .
+}
+
 # Is one leaf condition met now? Exit 0 for yes. For anchors, "met" means the anchor is missing.
 nsit_eval_leaf() {
   local source="$1" type="$2" value="$3" into="$4" into_at="$5" file="$6" name="$7" pattern="$8" created="$9"
   local ref iref tip f v
   case "$type" in
     date) [[ "$(date -u +%Y-%m-%d)" > "$value" ]] ;;
-    session) [ "$source" = "startup" ] || [ "$source" = "clear" ] ;;
+    session)
+      if [ -z "$value" ]; then
+        # an old session rule, not tied to a session: ends at any fresh start
+        [ "$source" = "startup" ] || [ "$source" = "clear" ]
+      else
+        # ends when its own session is cleared, or hasn't been seen for NSIT_SESSION_DAYS (7) days
+        [ "$source" = "clear" ] && [ "${NSIT_CUR_SESSION:-}" = "$value" ] && return 0
+        v="$(jq -r --arg s "$value" '.[$s] // empty' "$NSIT_ROOT/.claude/nsit/local/sessions.json" 2>/dev/null)"
+        [ -n "$v" ] || v="$created"
+        [ -n "$v" ] && jq -n -e --arg l "$v" --argjson d "${NSIT_SESSION_DAYS:-7}" '(now - ($l | fromdateiso8601)) >= ($d * 86400)' >/dev/null 2>&1
+      fi ;;
     manual) return 1 ;;
     branch_exists) nsit_branch_ref "$value" >/dev/null ;;
     branch_deleted) ! nsit_branch_ref "$value" >/dev/null && nsit_git rev-parse --git-dir >/dev/null ;;
@@ -114,7 +133,7 @@ nsit_eval_leaf() {
       case "$value" in
         script:*) ! nsit_has_script "${value#script:}" ;;
         make:*) ! nsit_has_make_target "${value#make:}" ;;
-        *) ! nsit_path_exists "$value" ;;
+        *) ! nsit_anchor_exists "$value" ;;
       esac ;;
     *) return 1 ;;
   esac
@@ -159,6 +178,63 @@ nsit_docs_stale() {
   printf '%s\n' "$out"
 }
 
+# Rules follow a moved folder or file: rewrite the rules that point at $2 to point at $3.
+# Caller holds the lock. stdout: [{id, text, paths, from, to}] (empty when no rule pointed there).
+nsit_apply_move() {
+  local root="$1" from="$2" to="$3" why="${4:-moved}" store result
+  store="$(nsit_store "$root")"
+  [ -f "$store" ] || { echo '[]'; return 0; }
+  result="$(nsit_jq -c --arg o "$from" --arg n "$to" --arg now "$(nsit_now_iso)" --arg why "$why" \
+    'include "store"; move_rules($o; $n; $now; $why)' "$store")" || { echo '[]'; return 1; }
+  if [ "$(jq '.moved | length' <<<"$result")" != "0" ]; then
+    jq '.store' <<<"$result" | nsit_store_write "$root" || { echo '[]'; return 1; }
+  fi
+  jq -c '.moved' <<<"$result"
+}
+
+# Where did a missing folder or file go? Asks git: renames committed since the rule was made,
+# staged renames, and unstaged moves (deleted files matched to new files by content).
+# Prints the new path only when the files all agree on one place that exists now.
+nsit_find_move() {
+  local a="${1#./}" created="$2" pairs
+  a="${a%/}"
+  [ -n "$a" ] && nsit_git rev-parse --git-dir >/dev/null || return 1
+  pairs="$( {
+    nsit_git log --since="$created" -M --diff-filter=R --name-status --format='' | awk -F'\t' '$1 ~ /^R/ {print $2 "\t" $3}'
+    nsit_git diff --cached -M --diff-filter=R --name-status | awk -F'\t' '$1 ~ /^R/ {print $2 "\t" $3}'
+    nsit_moved_by_content "$a"
+  } | awk -F'\t' -v a="$a" '$1 == a || index($1, a "/") == 1' )"
+  [ -n "$pairs" ] || return 1
+  printf '%s\n' "$pairs" | jq -R -s -r --arg a "$a" '
+    [ split("\n")[] | select(length > 0) | split("\t") | {old: .[0], new: .[1]}
+      | if .old == $a then .new
+        else (.old | ltrimstr($a + "/")) as $rest
+          | if (.new | endswith("/" + $rest)) then (.new | rtrimstr("/" + $rest)) else null end
+        end ] as $to
+    | ($to | map(select(. != null)) | unique) as $u
+    | if ($u | length) == 1 and ($to | all(. != null)) then $u[0] else empty end' |
+    while IFS= read -r t; do nsit_anchor_exists "$t" && printf '%s\n' "$t"; done | grep .
+}
+
+# Unstaged moves inside a git project: tracked files under $1 that are gone from disk,
+# matched by content to untracked files. stdout: "old<TAB>new" lines.
+nsit_moved_by_content() {
+  local a="$1" gone new line p
+  gone="$(mktemp "$NSIT_ROOT/.claude/nsit/.tmp.gone.XXXXXX" 2>/dev/null)" || return 0
+  new="$(mktemp "$NSIT_ROOT/.claude/nsit/.tmp.new.XXXXXX" 2>/dev/null)" || { rm -f "$gone"; return 0; }
+  nsit_git ls-files -s -- "$a" | while IFS= read -r line; do
+    p="${line#*$'\t'}"
+    [ -e "$NSIT_ROOT/$p" ] || printf '%s %s\n' "$(printf '%s' "$line" | awk '{print $2}')" "$p"
+  done > "$gone"
+  if [ -s "$gone" ]; then
+    ( cd "$NSIT_ROOT" && git ls-files --others --exclude-standard 2>/dev/null | grep -v '^\.claude/nsit/' | head -n 2000 > "$new.paths"
+      git hash-object --stdin-paths < "$new.paths" 2>/dev/null | paste -d ' ' - "$new.paths" > "$new" )
+    awk 'NR == FNR { old[$1] = substr($0, length($1) + 2); next }
+         ($1 in old) { print old[$1] "\t" substr($0, length($1) + 2) }' "$gone" "$new"
+  fi
+  rm -f "$gone" "$new" "$new.paths"
+}
+
 # Evaluate every active rule; expire and flag stale ones in the store. Caller holds the lock.
 # stdout: {ended: [...], stale: [...], docs: [...]}
 nsit_check() {
@@ -169,12 +245,22 @@ nsit_check() {
   if [ ! -f "$store" ]; then
     jq -n -c --argjson d "$docs" '{ended: [], stale: [], docs: $d}'; return 0
   fi
+  # rules follow folders and files that were moved or renamed since they were made
+  local moved='[]' id anchor created m to
+  while IFS="$US" read -r id anchor created; do
+    [ -n "$anchor" ] || continue
+    nsit_anchor_exists "$anchor" && continue
+    to="$(nsit_find_move "$anchor" "$created")" || continue
+    m="$(nsit_apply_move "$NSIT_ROOT" "$anchor" "$to" "found in git: \"${anchor%/}\" was moved to \"$to\"")"
+    moved="$(jq -c --argjson m "$m" '. + $m' <<<"$moved")"
+  done < <(jq -r --arg us "$US" '.rules[] | select(.status == "active") | . as $r | (.anchors // [])[]
+             | select(startswith("script:") or startswith("make:") | not) | [$r.id, ., ($r.created // "")] | join($us)' "$store")
   res="$(nsit_jq -r 'include "expiry"; check_leaves | leaves_rows' "$store" | nsit_eval_leaves "$source")" || return 1
   result="$(nsit_jq -c --argjson res "$res" --arg now "$(nsit_now_iso)" 'include "expiry"; apply_checks($res; $now)' "$store")" || return 1
   if [ "$(jq -r '.changed' <<<"$result")" = "true" ]; then
     jq '.store' <<<"$result" | nsit_store_write "$NSIT_ROOT" || return 1
   fi
-  jq -c --argjson d "$docs" '{ended, stale, docs: $d}' <<<"$result"
+  jq -c --argjson d "$docs" --argjson mv "$moved" '{ended, stale, docs: $d, moved: $mv}' <<<"$result"
 }
 
 # Files, folders and scripts a new rule depends on, found in its text and globs, that exist now.

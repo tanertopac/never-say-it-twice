@@ -124,7 +124,7 @@ nsit_render() {
 
   dir="$root/.claude/rules/nsit"
   keep=" "
-  for id in $(nsit_jq -r 'include "render"; active_rules[] | select(((.scope.paths // []) | length) > 0) | .id' "$store"); do
+  for id in $(nsit_jq -r 'include "render"; active_rules[] | select(((.scope.paths // []) | length) > 0 and session_of == null) | .id' "$store"); do
     mkdir -p "$dir"
     name="$(nsit_jq -r --arg id "$id" 'include "render"; .rules[] | select(.id == $id) | scoped_file_name' "$store")"
     nsit_jq -j --arg id "$id" 'include "render"; .rules[] | select(.id == $id) | scoped_file_content' "$store" | nsit_write_if_changed "$dir/$name"
