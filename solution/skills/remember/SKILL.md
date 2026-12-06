@@ -20,7 +20,7 @@ If this skill was invoked with arguments, the rule to remember is: $ARGUMENTS
 
 ## 2. Say where it applies
 
-- Tied to a folder or kind of file: add `--path` with a glob relative to the project root, e.g. `--path "src/api/**"` or `--path "**/*.test.ts"`. The rule is then only loaded when matching files are touched.
+- Tied to a folder or kind of file: add `--path` with a glob relative to the project root, e.g. `--path "src/api/**"` or `--path "**/*.test.ts"`. The rule is then shown to you only when you read or change matching files.
 - Project-wide: no `--path`. The rule goes into CLAUDE.md.
 
 ## 3. Say when it ends
@@ -50,7 +50,9 @@ For a rule that forbids running a command or changing certain files, add enforce
 - `--block-command REGEX`: matched against each simple command after wrappers are stripped (`sudo`, `env`, `FOO=1`, `bash -c`, `npx`). Anchor it, e.g. `'^npm (install|i|ci)( |$)'` or `'^git push .*--force'`.
 - `--block-path GLOB`: edits and writes to matching files, e.g. `"src/legacy/**"`.
 - `--alternative "..."`: what to do instead; it's shown when the action is blocked.
-- `--mode`: `escalate` (default: a reminder on the first slip, blocked after that), `block` (always blocked: use it when the user says "never", "must not", or is repeating a correction), or `remind`.
+- `--mode`: leave it out almost always. The default, `escalate`, reminds you on the first slip and blocks after that, so a rule that keeps being broken gets blocked anyway.
+  - `--mode block` (blocked from the very first time) only when the user's own words are absolute: "never", "must not", "under no circumstances", "forbidden". Or when they're correcting you for something they already told you. "From now on use pnpm", "don't touch X", "leave X alone until..." and "we use X" are not absolute: use the default.
+  - `--mode remind` (never blocked) when the user says it's a preference or a soft guideline ("prefer", "try to", "where possible").
 
 ## 5. Save it
 

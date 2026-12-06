@@ -20,7 +20,7 @@ def session_start_output($s; $root; $cli):
         hookEventName: "SessionStart",
         additionalContext: (
           "never-say-it-twice gives this project a memory. Remembered rules are kept in .claude/nsit/rules.json: "
-          + "global ones appear in CLAUDE.md under \"Remembered project rules\", path-scoped ones in .claude/rules/nsit/ (they load when you touch matching files), and enforced ones are checked before tool calls. "
+          + "global ones appear in CLAUDE.md under \"Remembered project rules\", path-scoped ones in .claude/rules/nsit/ and shown to you the first time you read or change a matching file, and enforced ones are checked before tool calls. "
           + (if ($act | length) == 0 then "No rules are remembered yet. "
              else "Active now: \($act | length) rule(s): \($global) global, \($scoped) path-scoped, \($enforced) enforced. " end)
           + "\n\n" + _protocol($cli; $root))
@@ -46,11 +46,13 @@ def remind_text:
   + _instead
   + (if .enforce.mode == "escalate" then " It is let through this once; the next time it will be blocked." else "" end);
 
-# Input: the PreToolUse payload. Output: {hits: [rule ids], out: hook JSON or null}.
-def pre_tool_use($s; $v; $root):
+# Input: the PreToolUse payload. $ctx: {session, shown: [rule ids already shown this session]}.
+# Output: {hits: [enforced rule ids that matched], shown: [path-scoped rule ids shown now], out: hook JSON or null}.
+def pre_tool_use($s; $v; $ctx; $root):
   . as $in
   | ($in.cwd // $root) as $cwd
   | ($in.tool_name // "") as $tool
+  | (if $ctx.session != null and $ctx.session == $in.session_id then ($ctx.shown // []) else [] end) as $seen
   | (if $tool == "Bash" then [($in.tool_input.command // "") | simple_commands] else [] end) as $cmds
   | (if $tool == "Bash" then [$cmds[] | write_targets | rel_to($root; $cwd) | select(. != null)]
      else [($in.tool_input.file_path // $in.tool_input.notebook_path // empty) | rel_to($root; $cwd) | select(. != null)]
@@ -64,10 +66,22 @@ def pre_tool_use($s; $v; $root):
           or any(($r.enforce.path_globs // [])[] as $g | $paths[] | glob_match($g); .))
       | ($v[$r.id].count // 0) as $n
       | . + {_n: $n, _deny: (.enforce.mode == "block" or (.enforce.mode == "escalate" and $n >= 1))} ] as $hits
+  | [$hits[].id] as $hit_ids
+  # path-scoped rules for the files this call touches, once per session (enforced hits already say it)
+  | [ $s.rules[]?
+      | select(.status == "active" and ((.scope.paths // []) | length) > 0)
+      | .id as $id
+      | select(any($hit_ids[], $seen[]; . == $id) | not)
+      | select(any(.scope.paths[] as $g | $paths[] | glob_match($g); .)) ] as $scoped
   | ($hits | map(select(._deny))) as $deny
   | ($hits | map(select(._deny | not))) as $remind
+  | (if ($scoped | length) > 0 then
+       "Project rules for " + ($paths | unique | join(", ")) + " (never-say-it-twice):\n"
+       + ([$scoped[] | rule_line] | join("\n"))
+     else null end) as $scoped_text
   | {
-      hits: [$hits[].id],
+      hits: $hit_ids,
+      shown: (if ($deny | length) > 0 then [] else [$scoped[].id] end),
       out: (
         if ($deny | length) > 0 then
           { hookSpecificOutput: {
@@ -75,9 +89,9 @@ def pre_tool_use($s; $v; $root):
               permissionDecision: "deny",
               permissionDecisionReason: ([$deny[] | deny_text] + [$remind[] | remind_text] | join("\n")) },
             systemMessage: ("never-say-it-twice blocked this: " + ([$deny[] | "\(.id) (\(_text))"] | join(", "))) }
-        elif ($remind | length) > 0 then
+        elif ($remind | length) > 0 or $scoped_text != null then
           { hookSpecificOutput: {
               hookEventName: "PreToolUse",
-              additionalContext: ([$remind[] | remind_text] | join("\n")) } }
+              additionalContext: ([$remind[] | remind_text] + [$scoped_text | select(. != null)] | join("\n\n")) } }
         else null end)
     };

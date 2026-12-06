@@ -1,5 +1,5 @@
 {
-  "description": "never-say-it-twice: loads remembered project rules at session start and enforces them before tool calls",
+  "description": "never-say-it-twice: loads remembered project rules at session start and shows path-scoped ones when matching files are read, and enforces them before tool calls",
   "hooks": {
     "SessionStart": [
       {
@@ -14,7 +14,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Bash|Edit|MultiEdit|Write|NotebookEdit",
+        "matcher": "Bash|Read|Edit|MultiEdit|Write|NotebookEdit",
         "hooks": [
           {
             "type": "command",

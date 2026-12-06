@@ -24,6 +24,8 @@ session_start() {
   if [ -n "${CLAUDE_ENV_FILE:-}" ]; then
     printf 'export NSIT_PROJECT_DIR=%q\n' "$root" >> "$CLAUDE_ENV_FILE" 2>/dev/null
   fi
+  # a new session, or a compacted one, has not seen any path-scoped rule yet
+  rm -f "$root/.claude/nsit/local/context.json" 2>/dev/null
   if [ -f "$store" ]; then
     nsit_lock "$root" && nsit_render "$root"
     nsit_unlock
@@ -36,12 +38,27 @@ session_start() {
 
 pre_tool_use() {
   [ -f "$store" ] || return 0
-  local viol="$root/.claude/nsit/local/violations.json" result hits tmp
+  local viol="$root/.claude/nsit/local/violations.json" ctx="$root/.claude/nsit/local/context.json"
+  local result hits shown sid tmp
   result="$(printf '%s' "$input" | nsit_jq -c \
     --slurpfile s "$store" \
     --slurpfile v <(cat "$viol" 2>/dev/null || echo '{}') \
+    --slurpfile c <(cat "$ctx" 2>/dev/null || echo '{}') \
     --arg root "$root" \
-    'include "hooks"; pre_tool_use($s[0]; $v[0]; $root)' 2>/dev/null)" || return 0
+    'include "hooks"; pre_tool_use($s[0]; $v[0]; $c[0]; $root)' 2>/dev/null)" || return 0
+  shown="$(jq -r '.shown | join(" ")' <<<"$result")"
+  sid="$(printf '%s' "$input" | jq -r '.session_id // ""')"
+  if [ -n "$shown" ] && [ -n "$sid" ]; then
+    # remember what this session has been shown, so each path-scoped rule is said once
+    mkdir -p "$root/.claude/nsit/local"
+    nsit_lock "$root"
+    tmp="$(mktemp "$root/.claude/nsit/.tmp.XXXXXX")"
+    (cat "$ctx" 2>/dev/null || echo '{}') |
+      jq --arg ids "$shown" --arg sid "$sid" \
+        'if .session != $sid then {session: $sid, shown: []} else . end | .shown = (.shown + ($ids | split(" ")) | unique)' > "$tmp" &&
+      mv "$tmp" "$ctx"
+    nsit_unlock
+  fi
   hits="$(jq -r '.hits | join(" ")' <<<"$result")"
   if [ -n "$hits" ]; then
     mkdir -p "$root/.claude/nsit/local"
