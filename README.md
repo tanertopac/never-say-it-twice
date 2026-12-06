@@ -76,8 +76,8 @@ solution/
   bin/nsit           the rule store's command line (add, list, show, forget, tidy, check, render)
   skills/            remember (Claude uses it on its own), rules, why, forget, tidy
   lib/*.jq, *.sh     store, redaction, rendering, command parsing, expiry checks, hook replies
-  tests/             unit tests: bash solution/tests/run.sh
-  evals/             one scenario per job, played with real Claude sessions: bash solution/evals/run.sh
+  tests/             unit tests: solution/tests/run.sh
+  evals/             one scenario per job, played with real Claude sessions: solution/evals/run.sh
 ```
 
 - **Session start:** checks end conditions and anchors, regenerates CLAUDE.md's block and `.claude/rules/nsit/`, and tells Claude what is active and what changed: rules that ended, stale rules and lines, look-alikes, commands that keep failing.
@@ -90,9 +90,9 @@ Works with bash 3.2 (macOS's own) and jq 1.6 or later.
 ## Testing
 
 ```bash
-bash solution/tests/run.sh      # unit tests, no Claude needed
-bash solution/evals/run.sh      # the six jobs with real Claude sessions (uses your Claude usage)
-bash solution/evals/run.sh J4   # one job
+solution/tests/run.sh           # unit tests, no Claude needed
+solution/evals/run.sh           # the six jobs with real Claude sessions (uses your Claude usage)
+solution/evals/run.sh J4        # one job
 ./try-plugin ~/some-project     # try it by hand, with only this plugin loaded
 ```
 

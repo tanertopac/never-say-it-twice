@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Eval scenarios: one per job, played with real Claude Code sessions on throwaway projects.
 #
-#   bash solution/evals/run.sh            all six jobs, one after the other
-#   bash solution/evals/run.sh J4 J6      only some
+#   solution/evals/run.sh                 all six jobs, one after the other
+#   solution/evals/run.sh J4 J6           only some
 #
 # Each session runs like ./try-plugin does: only this plugin, none of your own setup.
 # This uses your Claude usage: about two sessions per job. Projects go to $NSIT_EVAL_DIR
