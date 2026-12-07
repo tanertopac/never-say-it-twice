@@ -14,6 +14,8 @@ nsit: remembered project rules (never-say-it-twice)
   nsit supersede <new> <old>...       rule <new> replaces rules or hand-written lines (FILE:LINE, taken out
                                       of their file) that it contradicts or repeats
   nsit tidy                           look-alike rules to merge, and stale ones
+  nsit audit [--json]                 check the hand-written CLAUDE.md and .claude/rules files: look-alike
+                                      lines, possible contradictions, stale references, secrets (reads only)
   nsit move <old> <new>               rules that point at a moved folder or file follow it (done on its own
                                       for mv / git mv, and for moves git can see at session start)
   nsit check                          end rules whose condition is met, flag stale ones and stale CLAUDE.md lines
@@ -304,6 +306,17 @@ cmd_supersede() {
      ($l[] | "Took line \(.line) out of \(.file) (\($n) takes its place): \"\(.text | redact($envtext))\"")' "$store"
 }
 
+# A first look at the hand-written instruction files: look-alikes, possible contradictions,
+# stale references, secrets, lines about one folder. Reads only; Claude proposes the changes.
+cmd_audit() {
+  local root json=false a res
+  for a in "$@"; do case "$a" in --json) json=true ;; *) die "usage: nsit audit [--json]" ;; esac; done
+  root="$(nsit_root_from_cli)"
+  res="$(nsit_audit_json "$root")" || die "could not read the instruction files"
+  if [ "$json" = true ]; then printf '%s\n' "$res"; return 0; fi
+  nsit_jq -r --rawfile envtext <(nsit_env_text "$root") 'include "audit"; audit_text(.blame; $envtext)' <<<"$res"
+}
+
 cmd_check() {
   local root notes
   root="$(nsit_root_from_cli)"
@@ -368,6 +381,7 @@ case "${1:-}" in
   supersede|replace) shift; cmd_supersede "$@" ;;
   check) shift; cmd_check "$@" ;;
   tidy) shift; cmd_tidy "$@" ;;
+  audit) shift; cmd_audit "$@" ;;
   move|mv) shift; cmd_move "$@" ;;
   render) shift; cmd_render "$@" ;;
   ""|-h|--help|help) usage ;;

@@ -27,7 +27,7 @@ Restart Claude Code, then talk to it as usual.
 | **Know when a rule stops applying** | A rule can end on a date, with the session it was made in, when a branch is merged or deleted, a PR is merged, a tag or version is reached, a dependency is upgraded, a changelog lists a release, a file changes or a path disappears, or a combination. Every session start checks these against git and the files. A "for this session only" rule belongs to its session. It's kept out of CLAUDE.md and shown, and enforced, only in that session. It survives `--resume` and compaction, and other sessions starting don't end it. It ends when that session is cleared, or after 7 days without that session being seen. Rules also record the files, folders and scripts they mention: if one disappears, the rule is flagged as possibly stale. Hand-written CLAUDE.md lines that point at a missing path or `npm run` script are flagged too, and Claude offers a fix. |
 | **Apply a rule only where it belongs** | A rule can be tied to a folder (shown the first time Claude reads, searches or changes a matching file), a task (shown when your message mentions it, like *release*), or a moment (shown before every matching command, like `git commit`). Only project-wide rules go into CLAUDE.md. When a folder or file a rule points at is renamed or moved, the rule follows it: right away for Claude's own `mv` or `git mv`, and at the next session start for moves made outside Claude. Those are found through git's rename detection, or by matching file contents when the move isn't committed yet. The rule's history keeps the old path, and you're told. If the files went to several places, the plugin doesn't guess: the rule is flagged and Claude asks you. |
 | **Learn from what went wrong** | When a command fails, the plugin logs it with secrets removed, and tells Claude to save what really works once it finds it. When a related command then works, it reminds Claude. The lesson goes into CLAUDE.md under "How this project really works", and is shown again before that command runs. Commands that keep failing are listed at session start. |
-| **Keep the instructions clean** | A new rule is compared with the existing rules and with every hand-written instruction file: CLAUDE.md, nested CLAUDE.md files, CLAUDE.local.md and `.claude/rules/*.md`. A look-alike ("we switched to pnpm" against "Use npm…") stops the save until Claude says which one it replaces. The same subject in other words ("tabs" against "Indent with 2 spaces") or on the same paths is listed after the save, and Claude judges whether the new rule overrides it. Either way, the old one is replaced, not contradicted: an old line is taken out of its file, and an old rule is marked as replaced. Duplicates are shown once, and `/never-say-it-twice:tidy` merges look-alikes. |
+| **Keep the instructions clean** | A new rule is compared with the existing rules and with every hand-written instruction file: CLAUDE.md, nested CLAUDE.md files, CLAUDE.local.md and `.claude/rules/*.md`. A look-alike ("we switched to pnpm" against "Use npm…") stops the save until Claude says which one it replaces. The same subject in other words ("tabs" against "Indent with 2 spaces") or on the same paths is listed after the save, and Claude judges whether the new rule overrides it. Either way, the old one is replaced, not contradicted: an old line is taken out of its file, and an old rule is marked as replaced. Duplicates are shown once, and `/never-say-it-twice:tidy` merges look-alikes. In the first session in a project, the plugin takes a first look at your existing instruction files, finding look-alike lines, possible contradictions, stale paths, scripts and `@imports`, secrets, and lines that only matter in one folder, with who wrote each line and when (from git blame). It offers a cleaned-up version, and `/never-say-it-twice:audit` does the same on request. Your lines stay hand-written in your files: nothing is changed until you agree, and nothing is turned into a rule. |
 | **Stop a rule being broken again** | A rule that forbids a command or a change to some files is checked before every matching tool call. The first slip gets a reminder. After that the action is blocked, with the rule, who set it, why and what to do instead. Commands are parsed properly: `&&`, `;`, pipes, `bash -c`, `sudo`, `env FOO=1`, `npx` and the like don't get around a rule. |
 
 ### Commands
@@ -39,6 +39,7 @@ Restart Claude Code, then talk to it as usual.
 | `/never-say-it-twice:why R7` | Who set a rule, when, why, where it applies, when it ends |
 | `/never-say-it-twice:forget R7` | Stop using a rule ("forget R7" in plain words works too) |
 | `/never-say-it-twice:tidy` | Merge look-alike rules, deal with stale ones |
+| `/never-say-it-twice:audit` | Review your CLAUDE.md and `.claude/rules` files, and get a cleaned-up version to approve |
 
 Claude also has an `nsit` command on its PATH while the plugin is on (`nsit --help`). You can run it yourself as `solution/bin/nsit`.
 
@@ -49,7 +50,7 @@ Claude also has an `nsit` command on its PATH while the plugin is on (`nsit --he
 | `.claude/nsit/rules.json` | All rules, with their history: the source of truth | Yes: it's the team's memory |
 | `CLAUDE.md` | A block between `<!-- nsit:begin -->` and `<!-- nsit:end -->` with the project-wide rules and learned lessons. The rest of the file is yours: the plugin only changes it to take out a line a new rule replaces, when Claude runs `nsit add --supersedes CLAUDE.md:<line>` or `nsit supersede R7 CLAUDE.md:<line>`. The same goes for nested CLAUDE.md files, CLAUDE.local.md and your own `.claude/rules/*.md`. If there is no CLAUDE.md, one is created only when there is a project-wide rule. | Yes |
 | `.claude/rules/nsit/R7-*.md` | One file per folder-scoped rule, with `paths:` frontmatter, so Claude Code loads it on its own too | Yes |
-| `.claude/nsit/local/` | Per-machine state: how often each rule was broken, failed commands (with secrets removed), what each session has been shown, and when each session was last seen | No: a `.gitignore` there keeps it out |
+| `.claude/nsit/local/` | Per-machine state: how often each rule was broken, failed commands (with secrets removed), what each session has been shown, when each session was last seen, and that the first look was done | No: a `.gitignore` there keeps it out |
 
 Nothing is written outside the project. When Claude Code starts, the plugin adds two lines to its own session environment file. `NSIT_PROJECT_DIR` lets `nsit` find the project from any folder, and `NSIT_SESSION_ID` ties session-only rules to the session.
 
@@ -66,6 +67,28 @@ The skill also tells Claude to describe secrets ("the Stripe key in .env") inste
 ### Network and model calls
 
 None. The hooks and `nsit` are plain `bash` and `jq`, and only read git and the project's files. They never fetch or push. The parts that need judgement (wording a rule, picking its scope and end condition, deciding whether a failure taught something) are done by the Claude you're already talking to, through the skill and the hooks' messages. The plugin makes no model calls of its own.
+
+## Extensions
+
+### 1. First look at an existing CLAUDE.md
+
+Most projects already have a CLAUDE.md when the plugin arrives, and it has drifted: lines said twice, lines that contradict each other, paths and scripts that are gone, sometimes a token pasted in. On the first session in a project, the plugin reads every hand-written instruction file (CLAUDE.md, nested CLAUDE.md files, CLAUDE.local.md, `.claude/rules/*.md`) and runs `nsit audit`, which makes no model calls. It looks for:
+- look-alike lines;
+- lines on the same subject that may contradict each other;
+- stale paths, `npm run` scripts, `make` targets and `@imports`;
+- secrets (shown redacted);
+- lines that only matter in one folder.
+
+Each finding shows who wrote the line and when, from git blame.
+
+The developer sees one line, such as "first look at your CLAUDE.md: 10 possible issue(s)". Claude offers to clean up, and nothing changes until they agree. After one "yes":
+- Claude fixes the clear problems right away: it drops duplicates, corrects or removes stale lines, and replaces a secret's value with a description (and says to rotate the secret).
+- It then asks only about real choices: which side of a contradiction holds (it shows who wrote each line and when), and whether to move a one-folder line to that folder's CLAUDE.md.
+- It reports what changed and how to undo it (`git checkout -- CLAUDE.md`).
+
+The developer's lines stay hand-written in their own files; none of them is turned into a remembered rule. The first look runs once per project and machine, and `/never-say-it-twice:audit` runs it on request.
+
+To try it, run `./try-plugin` on a project with a messy CLAUDE.md, or `solution/evals/run.sh J5a`, which seeds one and checks the whole flow.
 
 ## How it works
 

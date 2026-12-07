@@ -71,5 +71,7 @@ def claude_md_refs:
   | ( ($line | scan("(?<![A-Za-z0-9_./:@~$-])(?:\\./)?([A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_.-]+)+/?)(?![A-Za-z0-9_/(-])") | .[0]
         | select(test("[*{}]") | not) | select(test("^[0-9.]+/") | not) | [$n, "path", .]),
       ($line | scan("\\b(?:npm|pnpm|yarn|bun)\\s+run\\s+([A-Za-z0-9_:.-]+)") | .[0] | [$n, "script", .]),
-      ($line | scan("`make\\s+([A-Za-z0-9_.-]+)") | .[0] | [$n, "make", .]) )
+      ($line | scan("`make\\s+([A-Za-z0-9_.-]+)") | .[0] | [$n, "make", .]),
+      # CLAUDE.md imports: @path/to/file.md (not emails, not ~/ home paths)
+      ($line | scan("(?:^|[\\s(])@((?:\\.{1,2}/)?[A-Za-z0-9_][A-Za-z0-9_./-]*\\.[A-Za-z0-9]+)") | .[0] | [$n, "import", .]) )
   | _row;

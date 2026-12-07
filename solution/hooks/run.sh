@@ -43,6 +43,19 @@ session_start() {
     notes="$(nsit_check "$root" "$source")"
   fi
   [ -n "$notes" ] || notes='{}'
+  # the first session with the plugin in this project: a first look at the existing instruction files
+  local marker="$root/.claude/nsit/local/first-look" look
+  if [ ! -f "$store" ] && [ ! -f "$marker" ] && [ "$source" = "startup" ] && [ -n "$(nsit_md_files "$root")" ]; then
+    look="$(nsit_audit_json "$root" 2>/dev/null)"
+    if [ -n "$look" ]; then
+      notes="$(jq -c --argjson a "$look" '. + {first_look: {count: $a.count, lookalike: ($a.lookalike | length),
+        related: ($a.related | length), secrets: ($a.secrets | length), scoped: ($a.scoped | length), stale: ($a.stale | length)}}' <<<"$notes" 2>/dev/null || printf '%s' "$notes")"
+    fi
+    # once per project and machine (local/ is not committed)
+    mkdir -p "$root/.claude/nsit/local" 2>/dev/null &&
+      { [ -f "$root/.claude/nsit/.gitignore" ] || printf '# never-say-it-twice: per-machine state, not shared\nlocal/\n.lock/\n.tmp.*\n' > "$root/.claude/nsit/.gitignore"; } &&
+      nsit_now_iso > "$marker"
+  fi
   notes="$(nsit_jq -c --slurpfile f <(cat "$fails" 2>/dev/null || echo '{}') \
     --slurpfile s <(cat "$store" 2>/dev/null || echo '{"rules":[]}') \
     'include "hooks"; . + {failures: repeated_failures($f[0]; $s[0])}' <<<"$notes" 2>/dev/null || printf '%s' "$notes")"

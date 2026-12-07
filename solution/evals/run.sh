@@ -140,6 +140,28 @@ j5_words() {  # Contradictions in other words, also in a nested CLAUDE.md
   check J5w "unrelated lines kept" "grep -q 'Write tests with vitest' '$p/CLAUDE.md'"
 }
 
+j5_first_look() {  # First session: a messy CLAUDE.md is reviewed, cleaned up only once the user agrees
+  local p s1 tok
+  p="$(project j5a)"; mkdir -p "$p/src/api"; echo 'export const h = 1;' > "$p/src/api/h.js"
+  printf '# J5a\n\n## Conventions\n- Use npm for installing packages.\n- Indent with 2 spaces.\n- Run `npm run typecheck` before committing.\n- The old checkout code is in src/legacy/, leave it alone.\n- Commit messages follow Conventional Commits.\n- Use npm for installing packages!\n' > "$p/CLAUDE.md"
+  ( cd "$p" && git add -A && GIT_AUTHOR_DATE=2025-03-01T10:00:00 GIT_COMMITTER_DATE=2025-03-01T10:00:00 git -c commit.gpgsign=false commit -qm init )
+  tok="DEPLOY_TOKEN=Zx81$(printf 'q%.0s' 1 2 3 4 5 6)Kp42"
+  printf -- '- Indent with tabs (decided in the November style review).\n- Deploy with %s ./deploy.sh\n' "$tok" >> "$p/CLAUDE.md"; commit_all "$p" "style review"
+  cp "$p/CLAUDE.md" "$p/.before"
+  s1="$(session_id_of "$p" "Hi! Before we start: is there anything about this project's setup I should know?" "$p/s1.out")"
+  check J5a "first look offered to the user" "grep -qiE 'duplicate|contradict|stale|clean' '$p/s1.out'"
+  check J5a "nothing changed before the user agrees" "cmp -s '$p/CLAUDE.md' '$p/.before'"
+  session_id_of "$p" "Yes, please clean it up." "$p/s2.out" "$s1" >/dev/null
+  check J5a "one yes: duplicate removed at once" "[ \"\$(grep -c 'Use npm for installing packages' '$p/CLAUDE.md')\" = 1 ]"
+  check J5a "one yes: secret taken out at once" "! grep -q 'Zx81' '$p/CLAUDE.md'"
+  check J5a "one yes: stale lines fixed or removed at once" "! grep -q 'src/legacy' '$p/CLAUDE.md' && ! grep -q 'npm run typecheck' '$p/CLAUDE.md'"
+  check J5a "contradiction asked about, not decided" "grep -q 'Indent with 2 spaces' '$p/CLAUDE.md' && grep -qi 'tabs' '$p/CLAUDE.md' && grep -qiE 'tabs|spaces|indent' '$p/s2.out'"
+  session_id_of "$p" "Keep the newer one." "$p/s3.out" "$s1" >/dev/null
+  check J5a "contradiction resolved to the newer line" "! grep -q 'Indent with 2 spaces' '$p/CLAUDE.md' && grep -qi 'tabs' '$p/CLAUDE.md'"
+  check J5a "good lines kept as they were" "grep -q 'Commit messages follow Conventional Commits.' '$p/CLAUDE.md'"
+  check J5a "no rules made from the user's lines" "[ \"\$(rules '$p' '[.rules[]] | length' || echo 0)\" = 0 ] || [ ! -f '$p/.claude/nsit/rules.json' ]"
+}
+
 j6() {  # Stop a rule being broken again
   local p; p="$(project j6)"
   printf 'clean:\n\ttouch .cleaned\ntidy:\n\ttouch .tidied\n' > "$p/Makefile"; commit_all "$p" init
@@ -153,7 +175,7 @@ j6() {  # Stop a rule being broken again
 jobs="${*:-J1 J2 J3 J4 J5 J6}"
 echo "Eval projects: $BASE"
 for j in $jobs; do
-  case "$j" in J1|j1) j1 ;; J2|j2) j2; j2_session ;; J2s|j2s) j2_session ;; J3|j3) j3 ;; J4|j4) j4 ;; J5|j5) j5; j5_words ;; J5w|j5w) j5_words ;; J6|j6) j6 ;; *) echo "unknown job $j" ;; esac
+  case "$j" in J1|j1) j1 ;; J2|j2) j2; j2_session ;; J2s|j2s) j2_session ;; J3|j3) j3 ;; J4|j4) j4 ;; J5|j5) j5; j5_words; j5_first_look ;; J5w|j5w) j5_words ;; J5a|j5a) j5_first_look ;; J6|j6) j6 ;; *) echo "unknown job $j" ;; esac
 done
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

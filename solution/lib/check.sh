@@ -156,25 +156,31 @@ nsit_eval_leaves() {
 # Hand-written CLAUDE.md lines that mention a project path, script or make target that is gone.
 # stdout: [{file, line, kind, token}]
 nsit_docs_stale() {
-  local md n kind token top out='[]' rel
-  for md in "$NSIT_ROOT/CLAUDE.md" "$NSIT_ROOT/.claude/CLAUDE.md"; do
-    [ -f "$md" ] || continue
-    rel="${md#"$NSIT_ROOT"/}"
+  local f md n kind token top dir out='[]'
+  while IFS= read -r f; do
+    md="$NSIT_ROOT/$f"
+    dir="$(dirname "$f")"; [ "$dir" = "." ] && dir=""
+    case "$f" in .claude/*) dir="" ;; esac
     while IFS="$US" read -r n kind token; do
       case "$kind" in
         path)
           token="${token#./}"
           top="${token%%/*}"
-          # only paths whose top folder is really in this project, so prose like "and/or" is ignored
-          [ -d "$NSIT_ROOT/$top" ] || continue
-          nsit_path_exists "$token" && continue ;;
+          # only paths whose top folder is really in this project (or next to this file),
+          # so prose like "and/or" is ignored
+          if [ -d "$NSIT_ROOT/$top" ]; then nsit_path_exists "$token" && continue
+          elif [ -n "$dir" ] && [ -d "$NSIT_ROOT/$dir/$top" ]; then nsit_path_exists "$dir/$token" && continue
+          else continue; fi ;;
         script) [ -f "$NSIT_ROOT/package.json" ] || continue; nsit_has_script "$token" && continue ;;
         make) nsit_has_make_target "$token" && continue ;;
+        import)
+          # imports are relative to the file that has them
+          [ -e "$(dirname "$md")/$token" ] && continue ;;
         *) continue ;;
       esac
-      out="$(jq -c --arg f "$rel" --argjson n "$n" --arg k "$kind" --arg t "$token" '. + [{file: $f, line: $n, kind: $k, token: $t}] | unique' <<<"$out")"
+      out="$(jq -c --arg f "$f" --argjson n "$n" --arg k "$kind" --arg t "$token" '. + [{file: $f, line: $n, kind: $k, token: $t}] | unique' <<<"$out")"
     done < <(nsit_jq -R -s -r 'include "expiry"; claude_md_refs' "$md" 2>/dev/null)
-  done
+  done < <(nsit_md_files "$NSIT_ROOT")
   printf '%s\n' "$out"
 }
 
@@ -286,4 +292,45 @@ nsit_auto_anchors() {
       ($text | scan("\\b(?:npm|pnpm|yarn|bun)\\s+run\\s+(test|start)\\b") | .[0] | "script:" + .),
       ($text | scan("`make\\s+([A-Za-z0-9_.-]+)") | .[0] | "make:" + .)' 2>/dev/null)
   printf '%s\n' "$out"
+}
+
+# Who wrote each line of the given instruction files, and when (git blame): {"FILE:LINE": {author, date}}
+nsit_blame_json() {
+  local f
+  for f in "$@"; do
+    git -C "$NSIT_ROOT" blame --line-porcelain -- "$f" 2>/dev/null |
+      awk -v f="$f" -v us="$US" '
+        /^[0-9a-f]+ [0-9]+ [0-9]+/ { line = $3; next }
+        /^author / { a = substr($0, 8); next }
+        /^author-time / { t = $2; next }
+        /^\t/ { if (a != "Not Committed Yet") print f us line us a us t }'
+  done | jq -R -s -c --arg us "$US" '
+    [split("\n")[] | select(length > 0) | split($us)
+     | {key: "\(.[0]):\(.[1])", value: {author: .[2], date: (.[3] | tonumber | todate | .[0:10])}}] | from_entries'
+}
+
+# The folders of this project that hold files (for "only about one folder").
+nsit_project_dirs() {
+  { if git -C "$NSIT_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      git -C "$NSIT_ROOT" ls-files -co --exclude-standard 2>/dev/null
+    else
+      (cd "$NSIT_ROOT" && find . \( -name node_modules -o -name .git \) -prune -o -type f -print 2>/dev/null | sed 's|^\./||')
+    fi; } | grep / | sed 's|/[^/]*$||' | awk -F/ '{ p = $1; print p; for (i = 2; i <= NF; i++) { p = p "/" $i; print p } }' |
+    sort -u | head -n 2000 | jq -R -s -c 'split("\n") | map(select(length > 0))'
+}
+
+# The audit as JSON (see lib/audit.jq), with who wrote each line.
+nsit_audit_json() {
+  local root="$1" store mdjson docs dirs files f
+  NSIT_ROOT="$root"; store="$(nsit_store "$root")"
+  mdjson="$(nsit_md_json "$root")"
+  docs="$(nsit_docs_stale)"
+  dirs="$(nsit_project_dirs)"
+  files=()
+  while IFS= read -r f; do files+=("$f"); done < <(jq -r '.[].file' <<<"$mdjson")
+  (cat "$store" 2>/dev/null || echo '{}') | nsit_jq -c \
+    --slurpfile md <(printf '%s' "$mdjson") --argjson docs "$docs" --argjson dirs "$dirs" \
+    --rawfile envtext <(nsit_env_text "$root") \
+    --slurpfile blame <(if [ ${#files[@]} -gt 0 ]; then nsit_blame_json "${files[@]}"; else echo '{}'; fi) \
+    'include "audit"; audit($md[0]; $docs; $dirs; $envtext) + {blame: $blame[0]}'
 }

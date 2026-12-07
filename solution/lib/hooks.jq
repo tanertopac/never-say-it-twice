@@ -25,7 +25,15 @@ def notes_text:
     (.docs[]? | "- \(.file) line \(.line) may be stale: it mentions "
         + (if .kind == "script" then "the \(.token) script, which package.json no longer has"
            elif .kind == "make" then "make \(.token), which the Makefile no longer has"
-           else "\(.token), which no longer exists" end) + ".") ]
+           elif .kind == "import" then "an import of \(.token), which doesn't exist"
+           else "\(.token), which no longer exists" end) + "."),
+    (.first_look | select(. != null and .count > 0)
+      | "- First look at this project's hand-written instructions (CLAUDE.md, .claude/rules): "
+        + ([ (if .lookalike > 0 then "\(.lookalike) look-alike pair(s)" else empty end),
+             (if .related > 0 then "\(.related) pair(s) on the same subject that may contradict" else empty end),
+             (if .secrets > 0 then "\(.secrets) line(s) that look like a secret" else empty end),
+             (if .scoped > 0 then "\(.scoped) line(s) about one folder only" else empty end) ] | join(", "))
+        + (if (.stale // 0) > 0 then ", and the stale lines above" else "" end) + ".") ]
   | join("\n");
 
 def _notes_advice($n):
@@ -33,7 +41,8 @@ def _notes_advice($n):
     (if (($n.ended // []) | length) > 0 then "Tell the user in one line which rules ended and why." else empty end),
     (if (($n.stale // []) | length) > 0 then "For a stale rule, ask the user whether to update it (save the corrected rule with --supersedes <id>) or forget it (nsit forget <id>)." else empty end),
     (if (($n.failures // []) | length) > 0 then "For a command that keeps failing, find out how this project runs it before using it, and save that as a fact (nsit add --kind fact --source failure --fixes \"<command>\" ...)." else empty end),
-    (if (($n.docs // []) | length) > 0 then "For a stale CLAUDE.md line, point it out and offer to correct or remove that line; change it only if the user agrees." else empty end) ]
+    (if (($n.first_look.count // 0) > 0) then "This is the first session with never-say-it-twice in this project. Tell the user in one or two lines what the first look found, and offer to clean up their instruction files. If they agree, follow the never-say-it-twice audit skill (`nsit audit` lists the findings): fix the clear problems right away, and ask only about real choices. Change nothing in those files unless the user agrees, and don't turn their lines into remembered rules."
+     elif (($n.docs // []) | length) > 0 then "For a stale CLAUDE.md line, point it out and offer to correct or remove that line; change it only if the user agrees." else empty end) ]
   | join(" ");
 
 def session_start_output($s; $root; $cli; $notes):
@@ -57,7 +66,7 @@ def session_start_output($s; $root; $cli; $notes):
              else "Active now: \($act | length) rule(s): \($global) global, \($scoped) path-scoped, \($enforced) enforced. " end)
           + (if ($tasks | length) > 0 then "Task rules: \($tasks | join(", ")). " else "" end)
           + (if ($mine | length) > 0 then "\n\nRules for this session only (kept out of CLAUDE.md; other sessions don't see them):\n" + ([$mine[] | rule_line] | join("\n")) else "" end)
-          + (if $nt != "" then "\n\nSince the last session:\n" + $nt + "\n" + _notes_advice($notes) else "" end)
+          + (if $nt != "" then "\n\n" + (if $notes.first_look then "Found at session start:\n" else "Since the last session:\n" end) + $nt + "\n" + _notes_advice($notes) else "" end)
           + (if ($pairs | length) > 0 then "\n\nThese rules look alike (duplicates, or one contradicting the other): "
                + ([$pairs[] | "\(.a) and \(.b)"] | join("; "))
                + ". When it fits the conversation, ask the user which wording to keep, then save it once with --supersedes for the others (run nsit tidy to see them)." else "" end)
@@ -69,6 +78,7 @@ def session_start_output($s; $root; $cli; $notes):
         (($notes.ended // [])[] | "\(.id) ended (\(.why))"),
         (if (($notes.stale // []) | length) > 0 then "may be stale: " + ([$notes.stale[].id] | join(", ")) else empty end),
         (if (($notes.docs // []) | length) > 0 then "\($notes.docs | length) CLAUDE.md line(s) may be stale" else empty end),
+        (if (($notes.first_look.count // 0) > 0) then "first look at your CLAUDE.md: \($notes.first_look.count) possible issue(s), run /never-say-it-twice:audit to review" else empty end),
         (if (($notes.failures // []) | length) > 0 then "\($notes.failures | length) command(s) keep failing" else empty end) ] as $m
       | if ($m | length) > 0 then {systemMessage: ("never-say-it-twice: " + ($m | join(" · ")))} else {} end );
 
