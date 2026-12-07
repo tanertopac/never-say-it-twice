@@ -49,6 +49,8 @@ add options:
                           disappears, the rule is flagged as possibly stale.
   --fixes "COMMAND"       for a fact learned from a failure: the command that failed (e.g. "npm test");
                           the plugin then shows this rule whenever that command is about to run or fails
+  --needs "COMMAND"       with --fixes: a step the failing command needs first (e.g. "make db-up"); if it hasn't
+                          run in the session, the command is stopped once with this rule (repeatable)
   --force                 save even if a similar rule exists
 EOF
 }
@@ -95,7 +97,7 @@ remove_md_lines() {
 }
 
 cmd_add() {
-  local root text="" reason="" kind="" mode="" alternative="" quote="" author="" source="" force=false fixes=""
+  local root text="" reason="" kind="" mode="" alternative="" quote="" author="" source="" force=false fixes="" needs='[]' nd
   local paths='[]' tasks='[]' commands='[]' block_commands='[]' block_paths='[]' expires='[]' anchors='[]' supersedes='[]' guessed='[]'
   root="$(nsit_root_from_cli)"
   while [ $# -gt 0 ]; do
@@ -119,6 +121,7 @@ cmd_add() {
       --guessed) guessed="$(push "$guessed" "$2")"; shift ;;
       --force) force=true ;;
       --fixes) fixes="$2"; shift ;;
+      --needs) needs="$(push "$needs" "$2")"; shift ;;
       -h|--help) usage; exit 0 ;;
       --*) die "unknown option $1 (see: nsit --help)" ;;
       *) text="${text:+$text }$1" ;;
@@ -131,6 +134,12 @@ cmd_add() {
     [ -n "$fixes" ] || die "--fixes needs the command that failed, e.g. --fixes \"npm test\""
     [ -n "$kind" ] || kind="fact"
     [ -n "$source" ] || source="failure"
+  fi
+  if [ "$needs" != "[]" ]; then
+    [ -n "$fixes" ] || die "--needs goes with --fixes: the command that fails without the step"
+    nd="$(nsit_jq -c 'include "match"; [.[] | {c: ., s: (command_sig // null)}] | if any(.[]; .s == null) then error("--needs takes a command, e.g. --needs \"make db-up\": " + ([.[] | select(.s == null) | .c] | join(", "))) else map(.s) | unique end' <<<"$needs" 2>&1)" ||
+      die "$(printf '%s' "$nd" | clean_jq_error)"
+    needs="$nd"
   fi
   [ -n "$author" ] || author="$(git -C "$root" config user.name 2>/dev/null)"
   [ -n "$author" ] || author="user"
@@ -182,13 +191,13 @@ cmd_add() {
     --arg alternative "$alternative" --arg quote "$quote" --arg author "$author" --arg source "$source" \
     --argjson force "$force" --argjson paths "$paths" --argjson tasks "$tasks" --argjson commands "$commands" \
     --argjson block_commands "$block_commands" --argjson block_paths "$block_paths" --argjson expires "$expires" \
-    --argjson anchors "$anchors" --argjson supersedes "$supersedes" --argjson guessed "$guessed" --argjson replaced "$replaced" \
+    --argjson anchors "$anchors" --argjson supersedes "$supersedes" --argjson guessed "$guessed" --argjson replaced "$replaced" --argjson needs "$needs" \
     'def opt: if . == "" then null else . end;
      {text: $text, reason: ($reason | opt), kind: ($kind | opt), mode: ($mode | opt),
       alternative: ($alternative | opt), quote: ($quote | opt), author: $author, source: ($source | opt),
       force: $force, paths: $paths, tasks: $tasks, commands: $commands,
       block_commands: $block_commands, block_paths: $block_paths, expires: $expires,
-      anchors: $anchors, supersedes: $supersedes, guessed: $guessed, replaced_lines: $replaced}')" || die "could not read the options"
+      anchors: $anchors, supersedes: $supersedes, guessed: $guessed, replaced_lines: $replaced, needs: $needs}')" || die "could not read the options"
 
   nsit_ensure_store "$root" || die "could not create $root/.claude/nsit"
   nsit_lock "$root"

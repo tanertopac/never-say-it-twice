@@ -172,7 +172,7 @@ def new_rule($a; $id; $now_iso; $now):
     replaced_lines: [($a.replaced_lines // [])[] | {file, text: .raw}],
     superseded_by: null,
     guessed: $a.guessed
-  };
+  } + (if (($a.needs // []) | length) > 0 then {needs: $a.needs} else {} end);
 
 # Pairs of active rules that look like duplicates or contradictions: [{a, b, score}]
 def similar_pairs:

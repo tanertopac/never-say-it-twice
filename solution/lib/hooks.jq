@@ -104,7 +104,7 @@ def remind_text:
 
 # The last $n characters, safe for multi-byte text in jq 1.6.
 def _clip($n): explode | if length > $n then ([8230] + .[-$n:]) else . end | implode;
-def _err: (.error // "") | sub("^Exit code [0-9]+\\s*"; "") | sub("\\s+$"; "") | _clip(400);
+def _err: (.error // "") | sub("^Exit code [0-9?]+\\s*"; "") | sub("\\s+$"; "") | _clip(400);
 def _first_line: split("\n") | map(select(test("\\S"))) | (.[0] // "") | _clip(160);
 def _active_rule($s; $id): if $id == null then null else first($s.rules[]? | select(.id == $id and .status == "active")) // null end;
 def _save_hint($sig): "nsit add --kind fact --source failure --fixes \"\($sig)\" --text \"...\" --reason \"...\"";
@@ -134,25 +134,110 @@ def post_tool_failure($f; $s):
             end)}} }
     end;
 
-def _related($a; $b): ($a | split(" ")) as $x | ($b | split(" ")) as $y | $x[0] == $y[0] or any($x[1:][]; IN($y[1:][]));
+# $b does what $a was for: the same command, the same subcommand with another tool (npm run build ->
+# pnpm run build), or a variant of it with the same tool (npm test -> npm run test:unit).
+# Not just the same tool: "go mod download" after "go test" failed is a step, not a replacement.
+def _related($a; $b):
+  ($a | split(" ")) as $x | ($b | split(" ")) as $y
+  | $a == $b
+    or (($x | length) > 1 and $x[1:] == $y[1:])
+    or ($x[0] == $y[0] and ($x | length) > 1 and ($y | length) > 1 and ($y[-1] | startswith($x[-1])));
 
-# PostToolUse on Bash: a command worked after a related one failed in this session.
-# Output: {close: [sigs], out}
+# Recovery steps: what ran between a failure and the first success, to turn into an instruction.
+def _mask_assign: gsub("(?<k>\\b[A-Za-z_][A-Za-z0-9_]*)=(?:\"[^\"]*\"|'[^']*'|[^\\s;&|)]+)"; "\(.k)=…");
+def _skip_step:
+  (.argv[0] | IN("cd", "pushd", "popd", "echo", "printf", "sleep", "true", "false", "pwd", "env", "printenv", "whoami",
+                 "uname", "date", "clear", "nsit", "set", "unset", "exit", "history"))
+  or any(.argv[1:][]; IN("--version", "-v", "-V", "--help", "-h", "version"))
+  or (.argv[0] != "export" and .argv[0] != "source" and .argv[0] != "." and (_sig1 | noise_sig));
+def _step_text:
+  if .argv[0] == "export" then "export " + ([.argv[1:][] | sub("=.*$"; "")] | join(" "))
+  elif .argv[0] == "source" or .argv[0] == "." then "source " + (.argv[1] // "")
+  else .argv | join(" ") | _mask_assign end
+  | _clip(160);
+# The steps in one command line, leaving out the command whose signature is $not.
+def line_steps($not):
+  reduce (simple_commands | select((.argv | length) > 0)) as $c ({prev: null, out: []};
+      # "npx prisma migrate" is also parsed as "prisma migrate": keep the form as typed
+      if .prev != null and (.prev | length) > ($c.argv | length) and (.prev[-($c.argv | length):] == $c.argv) then .
+      else .prev = $c.argv
+        | if ($c | _skip_step) or (($c | _sig1) == $not) then . else .out += [$c | _step_text] end
+      end)
+  | .out;
+
+def _steps_list: map("`\(.)`") | if length <= 1 then join("") else (.[:-1] | join(", ")) + ", then " + .[-1] end;
+
+# A command that failed before has now worked: what did it take? Output {text, reason, auto} or null.
+# auto: it keeps failing (2 times or more) and the evidence is clear (1-3 steps, no file edited in between).
+def failure_lesson($e; $in; $sig):
+  (($in.tool_input.command // "") | _clip(300)) as $line
+  | (($e.steps // []) + ($line | line_steps($sig))) as $steps
+  | ($line | _mask_assign) as $now
+  | (($e.command // "") | _mask_assign) as $then
+  | ($e.error | _first_line | _clip(120)) as $err
+  | ( if $sig == $e.sig and ($steps | length) > 0 then
+        {text: "Before `\($e.sig)`, run \($steps | _steps_list)", n: ($steps | length)}
+      elif $sig == $e.sig and $now != $then and ($now | test("^\\s*$") | not) then
+        {text: "Run `\($e.sig)` as `\($now)` here; `\($then)` fails", n: 1}
+      elif $sig != $e.sig then
+        {text: ("Use `\($now)`, not `\($e.sig)`" + (if ($steps | length) > 0 then " (after \($steps | _steps_list))" else "" end)), n: (1 + ($steps | length))}
+      else null end ) as $l
+  | if $l == null then null
+    else {sig: $e.sig, count: ($e.count // 1), text: $l.text,
+          needs: (if $sig == $e.sig then [$steps[] | command_sig | select(. != null)] | unique else [] end),
+          reason: "`\($e.sig)` failed \($e.count // 1) time(s) in this project (\($err)) and worked after this",
+          auto: ((($e.count // 1) >= 2) and $l.n <= 3 and (($e.edited // false) | not))}
+    end;
+
+# PostToolUse on Bash: a command worked. For commands that failed earlier in this session:
+# a related one working closes them (with a lesson when one can be drawn); anything else is a step.
+# Output: {close: [sigs], lessons: [...], step: {sigs, text} or null, out}
 def post_tool_success($f):
   . as $in
   | (($in.tool_input.command // "") | command_sig) as $sig
-  | if ($in.tool_name != "Bash") or $sig == null or ($sig | noise_sig) then {close: [], out: null}
+  | [ $f | to_entries[] | .value | select(.open_in != null and .open_in == $in.session_id and .resolved_by == null) ] as $openall
+  | ([$openall[] | select($sig != null and (($sig | noise_sig) | not) and _related(.sig; $sig))]) as $open
+  | (($in.tool_input.command // "") | line_steps(null)) as $mysteps
+  | {close: [$open[].sig],
+     lessons: [$open[] | failure_lesson(.; $in; $sig) | select(. != null)],
+     step: (if ($open | length) == 0 and ($mysteps | length) > 0 and ($openall | length) > 0
+            then {sigs: [$openall[].sig], text: $mysteps} else null end)}
+  | . as $r
+  | .out = (
+      [ $open[] | . as $o | select(any($r.lessons[]; .sig == $o.sig) | not) |
+        (if .sig == $sig then
+          "never-say-it-twice: `\(.sig)` failed earlier in this session (\(.error | _first_line)) and works now. If something you did in between was needed (a setup step, a service, an env var, a flag), that is how this project works: save it with " + _save_hint(.sig) + "."
+         else
+          "never-say-it-twice: `\(.sig)` failed earlier in this session (\(.error | _first_line)); `\($sig)` just worked. If that is how this project does it, save it with " + _save_hint(.sig) + "."
+         end) ] as $msgs
+      | if ($msgs | length) == 0 then null
+        else {hookSpecificOutput: {hookEventName: "PostToolUse", additionalContext: ($msgs | join("\n") + " Skip it if it was a one-off.")}} end);
+
+# A failure hidden by a pipe ("make test 2>&1 | tail -20" exits 0): the command is piped into a lookup,
+# and its output says it failed. Output: the PostToolUseFailure-like error text, or null.
+def masked_failure:
+  (.tool_input.command // "") as $line
+  | (((.tool_response.stdout // "") + "\n" + (.tool_response.stderr // "")) | tostring) as $o
+  | ($line | command_sig) as $sig
+  | if .tool_name != "Bash" or $sig == null or ($sig | noise_sig) then null
+    elif ($line | test("[^|]\\|[^|]") | not) then null
+    elif ([$line | simple_commands | .argv | select(length > 0) | {argv: .} | _sig1] | (index($sig) // -1) as $i
+          | $i >= 0 and ($i + 1) < length and all(.[$i + 1:][]; noise_sig)) | not then null
     else
-      [ $f | to_entries[] | .value | select(.open_in != null and .open_in == $in.session_id and .resolved_by == null and _related(.sig; $sig)) ] as $open
-      | if ($open | length) == 0 then {close: [], out: null}
-        else {close: [$open[].sig], out: {hookSpecificOutput: {hookEventName: "PostToolUse", additionalContext: (
-          [ $open[] |
-            (if .sig == $sig then
-              "never-say-it-twice: `\(.sig)` failed earlier in this session (\(.error | _first_line)) and works now. If something you did in between was needed (a setup step, a service, an env var, a flag), that is how this project works: save it with " + _save_hint(.sig) + "."
-             else
-              "never-say-it-twice: `\(.sig)` failed earlier in this session (\(.error | _first_line)); `\($sig)` just worked. If that is how this project does it, save it with " + _save_hint(.sig) + "."
-             end) ] | join("\n") + " Skip it if it was a one-off.")}}}
-        end
+      # only the lines that say it failed: the rest may be another command's output
+      [$o | split("\n")[] | select(test("^\\s*(npm ERR!|ERR_PNPM|error(\\[E[0-9]+\\])?:|Error:|ERROR\\b|FAIL(ED)?\\b|Traceback \\(most recent call last\\)|make(\\[[0-9]+\\])?: \\*\\*\\* |fatal:)")) | sub("^\\s+"; "")] as $bad
+      | if ($bad | length) == 0 then null else "Exit code ?\n" + ($bad | .[:4] | join("\n")) end
+    end;
+
+# What the plugin learned from failures, after the shell saved the clear ones.
+# $saved: [{sig, id, text}]; $drafts: lessons not saved on their own.
+def lessons_out($saved; $drafts):
+  ( [ ($saved[] | "never-say-it-twice learned \(.id) from a command that kept failing: \(.text). It is saved as a fact and shown whenever `\(.sig)` runs. Tell the user in one line; if it's wrong, run `nsit forget \(.id)` or save a corrected one with --supersedes \(.id)."),
+      ($drafts[] | "never-say-it-twice: `\(.sig)` failed earlier and works now. Drafted from what you ran in between: \"\(.text)\". If that is how this project works, save it: nsit add --kind fact --source failure --fixes \(.sig | @sh) --text \(.text | @sh) --reason \(.reason | @sh). Correct the wording first if a step wasn't needed; skip it if it was a one-off.") ]
+    | join("\n") ) as $ctx
+  | if $ctx == "" then null
+    else {hookSpecificOutput: {hookEventName: "PostToolUse", additionalContext: $ctx}}
+      + (if ($saved | length) > 0 then {systemMessage: ("never-say-it-twice learned from failures: " + ([$saved[] | "\(.id) \(.text)"] | join("; ")))} else {} end)
     end;
 
 # Moves a Bash command makes: mv and git mv. Output: [{src, dest}] as project-relative paths;
@@ -231,6 +316,15 @@ def pre_tool_use($s; $v; $ctx; $root; $f):
       | . as $r
       | select(any($r.scope.commands[] as $p | $cmds[] | command_text | (try test($p) catch false); .)) ] as $moments
   | ($in | failure_heads_up($f; $s; $seen)) as $heads
+  # facts learned from failures that need a step first ("Before make test, run make db-up"): if that step
+  # hasn't run in this session, stop the command once and say so (a second try goes through)
+  | (if $ctx.session != null and $ctx.session == $in.session_id then ($ctx.ran // []) else [] end) as $ran
+  | [$cmds[] | select((.argv | length) > 0) | _sig1] as $line_sigs
+  | [ $s.rules[]?
+      | select($tool == "Bash" and .status == "active" and in_session($in.session_id) and ((.needs // []) | length) > 0)
+      | select(.source.failed_command as $fc | $fc != null and any($line_sigs[]; . == $fc))
+      | select(any(.needs[]; IN($ran[], $line_sigs[])) | not)
+      | select(("N:" + .id) | IN($seen[]) | not) ] as $guards
   | ($hits | map(select(._deny))) as $deny
   | ($hits | map(select(._deny | not))) as $remind
   | ([ (if $heads != null then "never-say-it-twice: " + $heads.text else empty end),
@@ -238,9 +332,16 @@ def pre_tool_use($s; $v; $ctx; $root; $f):
        (if ($scoped | length) > 0 then "Project rules for " + ([$touched[] | select(. as $p | any($scoped[].scope.paths[]; . as $g | $p | _in_scope($g)))] | join(", ")) + " (never-say-it-twice):\n" + ([$scoped[] | rule_line] | join("\n")) else empty end) ]) as $ctx_text
   | {
       hits: $hit_ids,
-      shown: (if ($deny | length) > 0 then [] else [$scoped[].id] + (if $heads != null then ["F:" + $heads.sig] else [] end) end),
+      shown: ((if ($deny | length) > 0 then [] else [$scoped[].id] + (if $heads != null then ["F:" + $heads.sig] else [] end) end)
+             + [$guards[] | "N:" + .id]),
       out: (
-        if ($deny | length) > 0 then
+        if ($deny | length) == 0 and ($guards | length) > 0 then
+          { hookSpecificOutput: {
+              hookEventName: "PreToolUse",
+              permissionDecision: "deny",
+              permissionDecisionReason: ([$guards[] | "never-say-it-twice: \(.id): \(_text). `\(.source.failed_command)` failed here without it (\(.reason // "learned from failures" | sub("[.]+$"; ""))). Run \(.needs | map("`\(.)`") | join(" or ")) first; if it is already done, run the command again and it will go through."] | join("\n")) },
+            systemMessage: ("never-say-it-twice: " + ([$guards[] | "\(.id) asks for \(.needs | join(" or ")) before \(.source.failed_command)"] | join("; "))) }
+        elif ($deny | length) > 0 then
           { hookSpecificOutput: {
               hookEventName: "PreToolUse",
               permissionDecision: "deny",

@@ -111,6 +111,18 @@ user_prompt_submit() {
 }
 
 pre_tool_use() {
+  # a file edited while a command is failing: the edit may be the fix, so steps alone aren't clear evidence
+  if [ -f "$fails" ]; then
+    local tool sid
+    tool="$(printf '%s' "$input" | jq -r '.tool_name // ""' 2>/dev/null)"; sid="$(printf '%s' "$input" | jq -r '.session_id // ""' 2>/dev/null)"
+    case "$tool" in Edit|Write|MultiEdit|NotebookEdit)
+      if [ -n "$sid" ] && jq -e --arg s "$sid" 'any(.[]; .open_in == $s and .resolved_by == null and (.edited | not))' "$fails" >/dev/null 2>&1; then
+        nsit_lock "$root"
+        jq --arg s "$sid" 'map_values(if .open_in == $s then .edited = true else . end)' "$fails" | nsit_json_write "$root" "$fails"
+        nsit_unlock
+      fi ;;
+    esac
+  fi
   [ -f "$store" ] || return 0
   local viol="$root/.claude/nsit/local/violations.json"
   local result hits tmp
@@ -150,7 +162,9 @@ post_tool_failure() {
     jq --argjson r "$(jq -c '.record' <<<"$result")" --arg now "$(nsit_now_iso)" '
       .[$r.sig] = ((.[$r.sig] // {sig: $r.sig, first: $now, count: 0, resolved_by: null})
         | .count += 1 | .last = $now | .command = $r.command | .error = $r.error | .exit = $r.exit
-        | .open_in = (if $r.session == "" then null else $r.session end))
+        | .open_in = (if $r.session == "" then null else $r.session end)
+        # what runs from now until it works is what fixed it
+        | .steps = [] | .edited = false)
       | to_entries | sort_by(.value.last) | .[-50:] | from_entries' |
     nsit_json_write "$root" "$fails"
   nsit_unlock
@@ -182,20 +196,84 @@ post_tool_use() {
          systemMessage: ("never-say-it-twice: " + ([$m[] | "\(.id) now applies to \(.paths | join(", "))"] | join("; ")))}' -n)"
     fi
   fi
+  # a failure hidden by a pipe is a failure
+  local masked
+  masked="$(printf '%s' "$input" | nsit_jq -r 'include "hooks"; masked_failure // empty' 2>/dev/null)"
+  # what ran in this session, for rules that need a step first (only when there are such rules)
+  if [ -z "$masked" ] && [ -f "$store" ] && grep -q '"needs"' "$store" 2>/dev/null; then
+    local sigs sid tmp
+    sid="$(printf '%s' "$input" | jq -r '.session_id // ""')"
+    sigs="$(printf '%s' "$input" | nsit_jq -c 'include "match"; [(.tool_input.command // "") | simple_commands | select((.argv | length) > 0) | _sig1] | unique' 2>/dev/null)"
+    if [ -n "$sid" ] && [ -n "$sigs" ] && [ "$sigs" != "[]" ]; then
+      nsit_lock "$root"
+      tmp="$(mktemp "$root/.claude/nsit/.tmp.XXXXXX")"
+      (cat "$ctx" 2>/dev/null || echo '{}') |
+        jq --argjson r "$sigs" --arg sid "$sid" 'if .session != $sid then {session: $sid, shown: []} else . end | .ran = ((.ran // []) + $r | unique)' > "$tmp" &&
+        mv "$tmp" "$ctx"
+      nsit_unlock
+    fi
+  fi
+  if [ -n "$masked" ]; then
+    input="$(printf '%s' "$input" | jq -c --arg e "$masked" '. + {hook_event_name: "PostToolUseFailure", error: $e, is_interrupt: false}')"
+    local fo
+    fo="$(post_tool_failure)"
+    [ -n "$fo" ] && fo="$(jq -c '.hookSpecificOutput.hookEventName = "PostToolUse"' <<<"$fo")"
+    jq -c -n --argjson a "${out:-null}" --argjson b "${fo:-null}" '[$a, $b] | map(select(. != null)) as $all
+      | if ($all | length) == 0 then empty else
+          {hookSpecificOutput: {hookEventName: "PostToolUse", additionalContext: ([$all[].hookSpecificOutput.additionalContext | select(. != null)] | join("\n\n"))}}
+          + ([$all[].systemMessage | select(. != null)] as $m | if ($m | length) > 0 then {systemMessage: ($m | join(" · "))} else {} end)
+        end'
+    return 0
+  fi
   if [ ! -f "$fails" ]; then [ -n "$out" ] && printf '%s\n' "$out"; return 0; fi
   local result
   result="$(printf '%s' "$input" | nsit_jq -c \
     --slurpfile f "$fails" \
-    'include "hooks"; post_tool_success($f[0])' 2>/dev/null)" || return 0
-  if [ "$(jq -r '.close | length' <<<"$result")" = "0" ]; then [ -n "$out" ] && printf '%s\n' "$out"; return 0; fi
-  if [ -n "$out" ]; then
-    # both: one reply with both messages
-    result="$(jq -c --argjson o "$out" '.out.hookSpecificOutput.additionalContext = ($o.hookSpecificOutput.additionalContext + "\n\n" + .out.hookSpecificOutput.additionalContext) | .out.systemMessage = $o.systemMessage' <<<"$result")"
+    'include "hooks"; post_tool_success($f[0])' 2>/dev/null)" || { [ -n "$out" ] && printf '%s\n' "$out"; return 0; }
+
+  # a command that ran while others were failing: keep it as a possible recovery step
+  if [ "$(jq -r '.step != null' <<<"$result")" = "true" ]; then
+    nsit_lock "$root"
+    jq --argjson st "$(jq -c '.step' <<<"$result")" \
+      'reduce $st.sigs[] as $k (.; .[$k].steps = (((.[$k].steps // []) + $st.text) | .[-6:]))' "$fails" | nsit_json_write "$root" "$fails"
+    nsit_unlock
   fi
+  if [ "$(jq -r '.close | length' <<<"$result")" = "0" ]; then [ -n "$out" ] && printf '%s\n' "$out"; return 0; fi
   nsit_lock "$root"
-  jq --argjson c "$(jq -c '.close' <<<"$result")" 'reduce $c[] as $k (.; .[$k].open_in = null)' "$fails" | nsit_json_write "$root" "$fails"
+  jq --argjson c "$(jq -c '.close' <<<"$result")" 'reduce $c[] as $k (.; .[$k].open_in = null | .[$k].steps = [])' "$fails" | nsit_json_write "$root" "$fails"
   nsit_unlock
-  jq -c '.out // empty' <<<"$result"
+
+  # lessons: a command that keeps failing, with a clear fix, is saved on its own (nsit add also links the
+  # failure to the rule); the others are drafted for Claude to save
+  local saved='[]' drafts='[]' l sig text reason count res id lout
+  while IFS= read -r l; do
+    [ -n "$l" ] || continue
+    if [ "$(jq -r '.auto' <<<"$l")" = "true" ]; then
+      sig="$(jq -r '.sig' <<<"$l")"; text="$(jq -r '.text' <<<"$l")"; reason="$(jq -r '.reason' <<<"$l")"; count="$(jq -r '.count' <<<"$l")"
+      local needargs=() nn
+      while IFS= read -r nn; do [ -n "$nn" ] && needargs+=(--needs "$nn"); done < <(jq -r '.needs[]?' <<<"$l")
+      if res="$(NSIT_PROJECT_DIR="$root" NSIT_SESSION_ID="" "$NSIT_HOME/bin/nsit" add --kind fact --source failure --fixes "$sig" \
+                 --text "$text" --reason "$reason" --guessed reason ${needargs[@]+"${needargs[@]}"} \
+                 --author "never-say-it-twice (from $count failures of $sig)" 2>/dev/null)"; then
+        id="$(printf '%s' "$res" | sed -n 's/^Remembered \(R[0-9]*\):.*/\1/p' | head -n 1)"
+        if [ -n "$id" ]; then
+          saved="$(jq -c --arg id "$id" --slurpfile st "$store" '. + [($st[0].rules[] | select(.id == $id) | {id, sig: .source.failed_command, text: (.text | sub("[.]+$"; ""))})]' <<<"$saved")"
+          continue
+        fi
+      fi
+    fi
+    drafts="$(jq -c --argjson l "$l" '. + [$l]' <<<"$drafts")"
+  done < <(jq -c '.lessons[]' <<<"$result")
+
+  lout="$(nsit_jq -c -n --argjson s "$saved" --argjson d "$drafts" 'include "hooks"; lessons_out($s; $d) // empty')"
+  # one reply with every message
+  jq -c -n --argjson a "${out:-null}" --argjson b "$(jq -c '.out' <<<"$result")" --argjson c "${lout:-null}" '
+    [$a, $b, $c] | map(select(. != null)) as $all
+    | if ($all | length) == 0 then empty else
+        {hookSpecificOutput: {hookEventName: "PostToolUse",
+           additionalContext: ([$all[].hookSpecificOutput.additionalContext | select(. != null)] | join("\n\n"))}}
+        + ([$all[].systemMessage | select(. != null)] as $m | if ($m | length) > 0 then {systemMessage: ($m | join(" · "))} else {} end)
+      end'
 }
 
 case "$event" in

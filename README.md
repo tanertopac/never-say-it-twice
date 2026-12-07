@@ -90,6 +90,28 @@ The developer's lines stay hand-written in their own files; none of them is turn
 
 To try it, run `./try-plugin` on a project with a messy CLAUDE.md, or `solution/evals/run.sh J5a`, which seeds one and checks the whole flow.
 
+### 2. A command that keeps failing becomes an instruction
+
+Lessons shouldn't depend on someone typing them. When a command fails, the plugin keeps every command that runs after it in that session, ignoring lookups like `ls`, `cat` and `git status`. When the failed command finally works, the plugin works out what fixed it:
+- **A step first:** "Before `make test`, run `make db-up`".
+- **A different way to run it:** "Run `npm run migrate` as `DB_PASSWORD=… npm run migrate`". Values are never kept.
+- **A replacement:** "Use `pnpm run build`, not `npm run build`".
+
+If the command has failed twice or more in this project (counted on this machine) and the fix is clear, the plugin saves the instruction on its own:
+- as a fact, with the failures as its reason, marked as a guess;
+- with the author "never-say-it-twice (from N failures of …)";
+- in CLAUDE.md under "How this project really works".
+
+The developer sees one line with the undo (`nsit forget R7`). The fix counts as clear when it took at most 3 steps and no file was edited in between.
+
+Otherwise, for example after a first failure or with an unclear fix, Claude gets the draft and a ready-to-run `nsit add` command, and saves it only if it's really how the project works.
+
+For an instruction that needs a step first, the plugin stops the command once per session if that step hasn't run yet, and names the step. A second try goes through, so a step that is already done never blocks work.
+
+A failure that a pipe hides (`make test 2>&1 | tail`, which exits 0) is still caught from its output. Only the lines that say it failed are kept.
+
+To try it: `solution/evals/run.sh J4a`.
+
 ## How it works
 
 ```

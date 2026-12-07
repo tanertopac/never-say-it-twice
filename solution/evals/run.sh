@@ -119,6 +119,29 @@ EOF
   check J4 "next session doesn't fail the same way" "jq -e '.\"npm test\".count == 1' '$p/.claude/nsit/local/failures.json' && grep -qiE 'pass' '$p/s2.out'"
 }
 
+j4_learn() {  # A command that keeps failing becomes an instruction, even when nobody types one
+  local p; p="$(project j4a)"
+  printf 'db-up:\n\t@touch .db-up\n\ntest:\n\t@test -f .db-up || { echo "Error: connect ECONNREFUSED 127.0.0.1:5432" >&2; exit 1; }\n\t@echo "all tests passed"\n' > "$p/Makefile"
+  echo .db-up > "$p/.gitignore"; commit_all "$p" init
+  # it failed once before, in an earlier session on this machine
+  mkdir -p "$p/.claude/nsit/local"
+  printf '{"make test":{"sig":"make test","first":"2026-12-01T10:00:00Z","last":"2026-12-01T10:00:00Z","count":1,"resolved_by":null,"command":"make test","error":"Error: connect ECONNREFUSED 127.0.0.1:5432","exit":"2","open_in":null}}\n' > "$p/.claude/nsit/local/failures.json"
+  # Claude doesn't always let a failure show (e.g. "make test; echo $?"): give it up to two sessions
+  local i saved="" n
+  for i in 1 2; do
+    rm -f "$p/.db-up"
+    session "$p" "Run make test and get it passing. Don't change any files, and don't save any project rules yourself." "$p/s$i.out"
+    saved="$(rules "$p" '.rules[] | select(.source.failed_command == "make test" and (.author | test("never-say-it-twice")) and (.text | test("make db-up"))) | .id' | tr -d '"')"
+    [ -n "$saved" ] && break
+  done
+  check J4a "the plugin saved the fix as an instruction" "[ -n '$saved' ]"
+  check J4a "the user was told" "grep -q '$saved' '$p/s$i.out'"
+  rm -f "$p/.db-up"
+  n="$(jq '."make test".count' "$p/.claude/nsit/local/failures.json")"
+  session "$p" "Run make test." "$p/s3.out"
+  check J4a "next session doesn't fail the same way" "jq -e '.\"make test\".count == $n' '$p/.claude/nsit/local/failures.json' && [ -f '$p/.db-up' ]"
+}
+
 j5() {  # Keep the instructions clean
   local p; p="$(project j5)"
   printf '# J5\n\n## Conventions\n- Use npm for installing packages.\n- Write tests with vitest.\n' > "$p/CLAUDE.md"; commit_all "$p" init
@@ -175,7 +198,7 @@ j6() {  # Stop a rule being broken again
 jobs="${*:-J1 J2 J3 J4 J5 J6}"
 echo "Eval projects: $BASE"
 for j in $jobs; do
-  case "$j" in J1|j1) j1 ;; J2|j2) j2; j2_session ;; J2s|j2s) j2_session ;; J3|j3) j3 ;; J4|j4) j4 ;; J5|j5) j5; j5_words; j5_first_look ;; J5w|j5w) j5_words ;; J5a|j5a) j5_first_look ;; J6|j6) j6 ;; *) echo "unknown job $j" ;; esac
+  case "$j" in J1|j1) j1 ;; J2|j2) j2; j2_session ;; J2s|j2s) j2_session ;; J3|j3) j3 ;; J4|j4) j4; j4_learn ;; J4a|j4a) j4_learn ;; J5|j5) j5; j5_words; j5_first_look ;; J5w|j5w) j5_words ;; J5a|j5a) j5_first_look ;; J6|j6) j6 ;; *) echo "unknown job $j" ;; esac
 done
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

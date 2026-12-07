@@ -47,15 +47,17 @@ assert_eq "exit code kept" "$(jq -r '."npm test".exit' "$F")" "1"
 # it works after a setup step: suggest saving what worked, once
 works 'docker compose up -d' >/dev/null
 out="$(works 'npm test')"
-assert_contains "recovery noticed" "$(jq -r '.hookSpecificOutput.additionalContext' <<<"$out")" "failed earlier in this session"
-assert_contains "names what was needed" "$out" "something you did in between"
+ctxo="$(jq -r '.hookSpecificOutput.additionalContext' <<<"$out")"
+assert_contains "recovery noticed" "$ctxo" "failed earlier and works now"
+assert_contains "names what was needed" "$ctxo" 'Drafted from what you ran in between: "Before `npm test`, run `docker compose up -d`"'
+assert_contains "draft command is shell-safe" "$ctxo" "--text 'Before \`npm test\`, run \`docker compose up -d\`'"
 assert_eq "suggested only once" "$(works 'npm test')" ""
 
 # a related command worked instead
 fail 'npm run build' 'Exit code 1
 npm ERR! missing script: build' s2 >/dev/null
 out="$(works 'pnpm run build' s2)"
-assert_contains "alternative noticed" "$out" '`pnpm run build` just worked'
+assert_contains "alternative noticed" "$out" 'Use `pnpm run build`, not `npm run build`'
 assert_eq "unrelated success quiet" "$(fail 'make lint' 'Exit code 2' s3 >/dev/null; works 'ls -la' s3)" ""
 
 # repeated failure across sessions: stronger advice, heads-up before running it, session-start note

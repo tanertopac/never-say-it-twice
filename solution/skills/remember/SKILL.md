@@ -89,11 +89,14 @@ Never leave two instructions that say opposite things, and tell the user in one 
 When a command failed and you then found how the project really works (the right command, a setup step, a service to start, an env var that must be set), save it as a fact:
 
 ```bash
-nsit add --fixes "npm test" --text "Start the database first (docker compose up -d), then run npm test" \
+nsit add --fixes "npm test" --needs "docker compose up -d" \
+  --text "Start the database first (docker compose up -d), then run npm test" \
   --reason "tests need Postgres on port 5432; without it they fail with ECONNREFUSED"
 ```
 
-`--fixes` takes the command that failed; it makes the rule a fact learned from a failure, shows it whenever that command is about to run, and lists it in CLAUDE.md under "How this project really works". Name env vars, never their values. Don't save typos or one-off mistakes.
+`--fixes` takes the command that failed. It makes the rule a fact learned from a failure, shows it whenever that command is about to run, and lists it in CLAUDE.md under "How this project really works". `--needs` names a step the command needs first: if that step hasn't run in a session, the plugin stops the command once and says so. Name env vars, never their values. Don't save typos or one-off mistakes.
+
+The plugin also learns on its own. When a command that keeps failing works after a clear fix, it saves the fact itself and tells you; pass that on to the user in one line. When the fix isn't clear, it gives you a draft and the `nsit add` command: correct the wording if a step wasn't needed, and save it only if it's really how the project works. If it stops a command because a step is missing, run that step first (or run the command again if the step is already done).
 
 ## 5d. Stale and ended rules
 
