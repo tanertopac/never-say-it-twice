@@ -105,6 +105,31 @@ nsit_write_if_changed() {
   if [ -f "$dest" ] && cmp -s "$tmp" "$dest"; then rm -f "$tmp"; else mv "$tmp" "$dest"; fi
 }
 
+# The project's hand-written instruction files, relative to the root: CLAUDE.md, .claude/CLAUDE.md,
+# CLAUDE.local.md, nested CLAUDE.md files and .claude/rules/*.md (not the ones we render).
+nsit_md_files() {
+  local root="$1" f
+  {
+    for f in CLAUDE.md .claude/CLAUDE.md CLAUDE.local.md; do [ -f "$root/$f" ] && printf '%s\n' "$f"; done
+    if git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      git -C "$root" ls-files -co --exclude-standard -- '*CLAUDE.md' '*CLAUDE.local.md' '.claude/rules/*.md' 2>/dev/null
+    else
+      (cd "$root" && find . \( -name node_modules -o -name .git \) -prune -o \
+        \( -name CLAUDE.md -o -name CLAUDE.local.md -o -path './.claude/rules/*.md' \) -type f -print 2>/dev/null) | sed 's|^\./||'
+    fi
+  } | grep -v '^\.claude/rules/nsit/' | awk '!seen[$0]++' | head -n 50 |
+    while IFS= read -r f; do [ -f "$root/$f" ] && printf '%s\n' "$f"; done
+}
+
+# Those files as JSON: [{file, text}]
+nsit_md_json() {
+  local root="$1" f out='[]'
+  while IFS= read -r f; do
+    out="$(printf '%s' "$out" | jq -c --arg f "$f" --rawfile t "$root/$f" '. + [{file: $f, text: $t}]')"
+  done < <(nsit_md_files "$root")
+  printf '%s\n' "$out"
+}
+
 # Regenerate CLAUDE.md's managed block and .claude/rules/nsit/*.md from the store. Caller holds the lock.
 nsit_render() {
   local root="$1" store md dir id name keep

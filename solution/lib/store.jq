@@ -68,12 +68,15 @@ def similar_rules($text):
     | {id, text, score: similarity(.text; $text)} | select(.score >= 0.5) ]
   | sort_by(-.score);
 
-# Hand-written instruction lines of a CLAUDE.md (outside our block and code fences): [{id: "CLAUDE.md:7", line, text}]
+# Hand-written instruction lines of a CLAUDE.md or rules file (outside our block, code fences and
+# YAML front matter): [{id: "CLAUDE.md:7", file, line, raw, text}]
 def md_lines($file):
   split("\n") | to_entries
-  | reduce .[] as $l ({skip: false, fence: false, out: []};
+  | reduce .[] as $l ({skip: false, fence: false, fm: false, out: []};
       ($l.value) as $t
-      | if ($t | test("<!-- nsit:begin")) then .skip = true
+      | if $l.key == 0 and ($t | test("^---\\s*$")) then .fm = true
+        elif .fm then (if ($t | test("^---\\s*$")) then .fm = false else . end)
+        elif ($t | test("<!-- nsit:begin")) then .skip = true
         elif ($t | test("<!-- nsit:end")) then .skip = false
         elif ($t | test("^\\s*(```|~~~)")) then .fence = (.fence | not)
         elif .skip or .fence then .
@@ -82,12 +85,47 @@ def md_lines($file):
                        text: ($t | sub("^\\s*([-*+]|[0-9]+[.)])\\s+"; "") | sub("\\s+$"; ""))}] end)
   | [.out[] | select((.text | [scan("[A-Za-z0-9]+")] | length) >= 3)];
 
-# Active rules, and hand-written CLAUDE.md lines, that look like the same rule or its opposite.
+# $md is one instruction file {file, text} or a list of them; their hand-written lines.
+def all_md_lines($md):
+  [ ($md | if type == "array" then .[] elif type == "object" then . else empty end)
+    | select(.text != null) | . as $f | $f.text | md_lines($f.file // "CLAUDE.md")[] ];
+
+# Active rules, and hand-written instruction lines, that look like the same rule or its opposite.
 def similar_with_md($text; $md):
   similar_rules($text)
-  + [ ($md.text // "") | md_lines($md.file // "CLAUDE.md")[]
-      | {id, text, score: similarity(.text; $text)} | select(.score >= 0.5) ]
+  + [ all_md_lines($md)[] | {id, text, score: similarity(.text; $text)} | select(.score >= 0.5) ]
   | sort_by(-.score);
+
+# Related, but below the look-alike bar: what the new rule might contradict or repeat in other words
+# ("Use yarn" vs "Use npm for installing packages", "Indent with tabs" vs "Indent with 2 spaces").
+# Word stems shared, or the same paths, task or command. Claude reads the list and decides.
+def _stem:
+  if length > 6 and test("ations?$") then sub("ations?$"; "")
+  elif length > 5 and test("ings?$") then sub("ings?$"; "")
+  elif length > 4 and test("ed$") then sub("ed$"; "")
+  elif length > 3 and test("[^s]s$") then sub("s$"; "")
+  else . end;
+def _stems: [_words[] | _stem | select(length >= 3 and (IN(_stopwords[]) | not))] | unique;
+def _glob_base: sub("[*?{\\[].*$"; "") | sub("/+$"; "");
+def _paths_meet($a; $b):
+  any($a[] | _glob_base; . as $x | any($b[] | _glob_base; . as $y
+    | $x == "" or $y == "" or $x == $y or ($x | startswith($y + "/")) or ($y | startswith($x + "/"))));
+def _scope_meets($n; $r):
+  (($n.paths // []) | length) > 0 and (($r.paths // []) | length) > 0 and _paths_meet($n.paths; $r.paths)
+  or any(($n.tasks // [])[]; IN(($r.tasks // [])[]))
+  or any(($n.commands // [])[]; IN(($r.commands // [])[]));
+def related_to($text; $scope; $md; $skip; $limit):
+  ($text | _stems) as $mine
+  | [ (.rules[] | select(.status == "active") | {id, text, scope: (.scope // {})}),
+      (all_md_lines($md)[] | {id, text, scope: {}}) ]
+  | map(select(.id | IN($skip[]) | not)
+        | . as $c
+        | {id, text,
+           shared: [($c.text | _stems)[] | select(IN($mine[]))],
+           same_scope: _scope_meets($scope; $c.scope)}
+        | select((.shared | length) > 0 or .same_scope))
+  | sort_by(-(.shared | length), (if .same_scope then 0 else 1 end))
+  | .[:$limit];
 
 def _check_args($a):
   if (($a.text // "") | test("^\\s*$")) then error("a rule needs text: nsit add --text \"...\"")
@@ -162,6 +200,25 @@ def add_rule($a; $now_iso; $now; $md):
                   else . end)
               | .rules += [$r])}
         end
+    end;
+
+# After the fact: rule $new replaces active rules $olds and hand-written lines $lines ([{file, raw}]).
+def supersede_rule($new; $olds; $lines; $now_iso):
+  . as $s
+  | ([$olds[] | select(. as $id | any($s.rules[]; .id == $id and .status == "active") | not)]) as $missing
+  | if any($s.rules[]; .id == $new and .status == "active") | not then
+      {ok: false, error: "no active rule \($new) (see: nsit list)"}
+    elif any($olds[]; . == $new) then {ok: false, error: "a rule can't replace itself"}
+    elif ($missing | length) > 0 then
+      {ok: false, error: "can't replace \($missing | join(", ")): no active rule with that id (see: nsit list)"}
+    else
+      {ok: true, store: (.rules |= map(
+        if .id == $new then
+          .supersedes = ((.supersedes // []) + $olds | unique)
+          | .replaced_lines = ((.replaced_lines // []) + [$lines[] | {file, text: .raw}])
+        elif (.id | IN($olds[])) then
+          .status = "superseded" | .superseded_by = $new | .status_reason = "replaced by \($new)" | .ended = $now_iso
+        else . end))}
     end;
 
 def forget_rule($id; $why; $now_iso):

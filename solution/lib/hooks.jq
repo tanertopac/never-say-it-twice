@@ -10,7 +10,7 @@ def _protocol($cli; $root):
   + "Save session-only instructions too, with --expires session: they're tied to this session, survive compaction and resume, and stay out of CLAUDE.md. "
   + "Scope a rule to where it applies (a folder, a task, or a moment before a command) so it stays out of CLAUDE.md otherwise. "
   + "After a failed command, once you find how the project really works, save it as a fact with --fixes \"<failed command>\". "
-  + "If the user says \"forget R7\", run `nsit forget R7`. To change a rule, save the corrected one with `--supersedes R7`; to update a hand-written CLAUDE.md line, use `--supersedes CLAUDE.md:<line>`. "
+  + "If the user says \"forget R7\", run `nsit forget R7`. To change a rule, save the corrected one with `--supersedes R7`; to update a hand-written line in any CLAUDE.md or .claude/rules file, use `--supersedes <file>:<line>`. Before saving, check that the new rule doesn't contradict one you already have, even in other words; if nsit lists related rules after saving, replace the one it overrides with `nsit supersede <new> <old>`. "
   + "Never put secret values (keys, tokens, passwords, .env values) into a rule: describe them instead. "
   + "`nsit` is on your PATH; if it isn't found, use \"\($cli)\". The project root is \($root).";
 

@@ -67,13 +67,22 @@ nsit add --text "Use pnpm, not npm." --reason "the lockfile is pnpm-lock.yaml" \
   --block-command '^npm (install|i|ci)( |$)' --alternative "pnpm install"
 ```
 
-- If `nsit` says a similar rule exists: when the new rule replaces or contradicts it, run the same command again with `--supersedes <id>`. When it is really a different rule, add `--force`. Never leave two rules that say opposite things.
+- If `nsit` says a similar rule exists, or lists related ones after saving, follow 5b.
 - If the user corrects a saved rule ("no, only in src/api"), save the corrected version with `--supersedes <id>`.
 - If the user says "forget R7", run `nsit forget R7`.
 
 ## 5b. Replace, don't contradict
 
-`nsit` also compares the new rule with the hand-written lines of CLAUDE.md. If it reports a line such as `CLAUDE.md:12` that the new rule updates or contradicts ("Use npm" when the user now says pnpm), run the command again with `--supersedes CLAUDE.md:12`. That line is taken out of CLAUDE.md and the new rule takes its place. Never leave both.
+Before saving, compare the new rule with what you already have in context: the remembered rules and every CLAUDE.md you've seen. Does it change something one of them says, even in other words? For example, "use yarn" against "use pnpm, not npm", or "tabs" against "2 spaces". If so, save it with `--supersedes <id>`. A hand-written line goes as `FILE:LINE`, e.g. `CLAUDE.md:12`, `src/api/CLAUDE.md:3` or `.claude/rules/style.md:5`. That line is taken out of its file and the new rule takes its place.
+
+`nsit` checks this too, against every instruction file: CLAUDE.md, nested CLAUDE.md files, CLAUDE.local.md and `.claude/rules/*.md`.
+- If the wording is close, it refuses to save and names the rule or line. Re-run with `--supersedes <id>`, or with `--force` if it really is a different rule.
+- After saving, it may list "Related" rules and lines: same subject in other words, or the same paths. Read each one.
+  - If the new rule changes what one says, run `nsit supersede <new id> <id>`.
+  - If it only repeats one, run `nsit forget <new id>`.
+  - If none conflicts, carry on.
+
+Never leave two instructions that say opposite things, and tell the user in one line what you replaced.
 
 ## 5c. Lessons from failures
 

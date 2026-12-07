@@ -11,6 +11,8 @@ nsit: remembered project rules (never-say-it-twice)
   nsit list [--all]                   active rules (--all: also retired, superseded, expired)
   nsit show <id>                      everything about one rule: who, when, why, scope, history
   nsit forget <id> [--reason "..."]   stop using a rule (kept in the store as retired)
+  nsit supersede <new> <old>...       rule <new> replaces rules or hand-written lines (FILE:LINE, taken out
+                                      of their file) that it contradicts or repeats
   nsit tidy                           look-alike rules to merge, and stale ones
   nsit move <old> <new>               rules that point at a moved folder or file follow it (done on its own
                                       for mv / git mv, and for moves git can see at session start)
@@ -34,8 +36,9 @@ add options:
   --mode escalate|block|remind   escalate (default): remind on the first slip, then block
   --alternative "..."     what to do instead (shown when blocking)
   --kind instruction|prohibition|fact   fact = how the project really works (learned from a failure)
-  --supersedes ID         this rule replaces rule ID, or a hand-written line given as CLAUDE.md:LINE,
-                          which is then taken out of CLAUDE.md (repeatable)
+  --supersedes ID         this rule replaces rule ID, or a hand-written line given as FILE:LINE
+                          (CLAUDE.md:12, src/api/CLAUDE.md:3, .claude/rules/style.md:5), which is
+                          then taken out of its file (repeatable)
   --quote "..."           the user's own words
   --author "..."          who said it (default: git user.name)
   --source prompt|failure|manual
@@ -65,6 +68,28 @@ norm_glob() {
     *) [ -d "$root/$p" ] && p="${p%/}/**" ;;
   esac
   printf '%s\n' "$p"
+}
+
+# FILE:LINE references to hand-written instruction lines: prints [{id, file, line, raw, text}], or fails.
+resolve_md_refs() {
+  local res bad
+  res="$(nsit_jq -c -n --slurpfile md <(printf '%s' "$1") --argjson r "$2" \
+    'include "store"; all_md_lines($md[0]) as $l | [$r[] as $ref | (first($l[] | select(.id == $ref)) // {missing: $ref})]')" ||
+    die "could not read the instruction files"
+  bad="$(jq -r '[.[] | select(.missing) | .missing] | join(", ")' <<<"$res")"
+  [ -z "$bad" ] || die "can't replace $bad: no hand-written instruction on that line (ids look like CLAUDE.md:12 or src/api/CLAUDE.md:3)"
+  printf '%s\n' "$res"
+}
+
+# Take replaced lines out of their files (only if the line still reads the same).
+remove_md_lines() {
+  local root="$1" f
+  while IFS= read -r f; do
+    [ -f "$root/$f" ] || continue
+    jq -R -s -j --arg f "$f" --argjson ls "$2" \
+      'split("\n") | to_entries | map(select((.key + 1) as $n | .value as $v | any($ls[]; .file == $f and .line == $n and .raw == $v) | not) | .value) | join("\n")' \
+      "$root/$f" | nsit_write_if_changed "$root/$f"
+  done < <(jq -r '[.[].file] | unique[]' <<<"$2")
 }
 
 cmd_add() {
@@ -140,17 +165,13 @@ cmd_add() {
   auto="$(nsit_auto_anchors "$root" "$text" "$(jq -c -n --argjson a "$paths" --argjson b "$block_paths" '$a + $b')")"
   anchors="$(jq -c -n --argjson a "$anchors" --argjson b "$auto" '$a + $b | unique')"
 
-  # hand-written CLAUDE.md lines: compared with the new rule, and replaced with --supersedes CLAUDE.md:N
-  local md mdrel mdjson lines replaced='[]'
-  md="$root/CLAUDE.md"; [ ! -f "$md" ] && [ -f "$root/.claude/CLAUDE.md" ] && md="$root/.claude/CLAUDE.md"
-  mdrel="${md#"$root"/}"
-  if [ -f "$md" ]; then mdjson="$(jq -n -c --arg f "$mdrel" --rawfile t "$md" '{file: $f, text: $t}')"; else mdjson='{}'; fi
-  if jq -e 'any(.[]; test("^[^R].*:[0-9]+$"))' <<<"$supersedes" >/dev/null; then
-    lines="$(nsit_jq -c --argjson md "$mdjson" 'include "store"; ($md.text // "") | md_lines($md.file // "CLAUDE.md")' -n)"
-    replaced="$(jq -c --argjson l "$lines" '[.[] | select(test("^[^R].*:[0-9]+$")) as $ref | ($l[] | select(.id == $ref)) // {missing: $ref}]' <<<"$supersedes")"
-    a="$(jq -r '[.[] | select(.missing) | .missing] | join(", ")' <<<"$replaced")"
-    [ -z "$a" ] || die "can't replace $a: no hand-written instruction on that line of $mdrel"
-    supersedes="$(jq -c '[.[] | select(test("^[^R].*:[0-9]+$") | not)]' <<<"$supersedes")"
+  # hand-written instruction lines (CLAUDE.md, nested CLAUDE.md files, CLAUDE.local.md, .claude/rules):
+  # compared with the new rule, and replaced with --supersedes FILE:LINE
+  local mdjson replaced='[]'
+  mdjson="$(nsit_md_json "$root")"
+  if jq -e 'any(.[]; test(":[0-9]+$"))' <<<"$supersedes" >/dev/null; then
+    replaced="$(resolve_md_refs "$mdjson" "$(jq -c '[.[] | select(test(":[0-9]+$"))]' <<<"$supersedes")")" || exit 2
+    supersedes="$(jq -c '[.[] | select(test(":[0-9]+$") | not)]' <<<"$supersedes")"
   fi
 
   local args result store id
@@ -171,7 +192,7 @@ cmd_add() {
   nsit_lock "$root"
   store="$(nsit_store "$root")"
   result="$(nsit_jq -c --argjson a "$args" --arg now_iso "$(nsit_now_iso)" --argjson now "$(nsit_now_epoch)" \
-    --argjson md "$mdjson" 'include "store"; add_rule($a; $now_iso; $now; $md)' "$store" 2>&1)" || die "$(printf '%s' "$result" | clean_jq_error)"
+    --slurpfile md <(printf '%s' "$mdjson") 'include "store"; add_rule($a; $now_iso; $now; $md[0])' "$store" 2>&1)" || die "$(printf '%s' "$result" | clean_jq_error)"
 
   if [ "$(jq -r '.ok' <<<"$result")" = "true" ]; then
     id="$(jq -r '.rule.id' <<<"$result")"
@@ -184,23 +205,33 @@ cmd_add() {
         jq --arg id "$id" --arg c "$fixes" --arg now "$(nsit_now_iso)" '.[$c] = ((.[$c] // {sig: $c, first: $now, count: 0}) | .resolved_by = $id | .open_in = null)' |
         nsit_json_write "$root" "$fl"
     fi
-    if [ "$replaced" != "[]" ]; then
-      # take the replaced lines out of CLAUDE.md; the new rule takes their place in the managed block
-      jq -R -s -j --argjson ls "$replaced" \
-        'split("\n") | to_entries | map(select((.key + 1) as $n | .value as $v | any($ls[]; .line == $n and .raw == $v) | not) | .value) | join("\n")' \
-        "$md" | nsit_write_if_changed "$md"
-    fi
+    # take the replaced lines out of their files; the new rule takes their place in the managed block
+    [ "$replaced" = "[]" ] || remove_md_lines "$root" "$replaced"
     nsit_render "$root"
     nsit_jq -r --arg id "$id" 'include "render"; .rules[] | select(.id == $id) | announce' "$store"
     # print the stored copy: it has been through redaction
     jq -r --arg id "$id" --argjson ls "$replaced" '.rules[] | select(.id == $id) | (.replaced_lines // []) | to_entries[]
       | "It replaces line \($ls[.key].line) of \(.value.file), which said: \"\(.value.text | sub("^\\s*([-*+]|[0-9]+[.)])\\s+"; ""))\" (taken out)."' "$store"
+    # related rules and lines in other words or the same scope: Claude decides whether the new rule
+    # contradicts or repeats one of them, and fixes it with nsit supersede / nsit forget
+    nsit_jq -r --arg id "$id" --slurpfile md <(printf '%s' "$mdjson") --rawfile envtext <(nsit_env_text "$root") \
+      --argjson skip "$(jq -c -n --arg id "$id" --argjson s "$supersedes" --argjson l "$replaced" '[$id] + $s + [$l[].id]')" \
+      'include "store"; include "redact";
+       (.rules[] | select(.id == $id)) as $r
+       | related_to($r.text; $r.scope; $md[0]; $skip; 6)
+       | if length == 0 then empty else
+           "",
+           "Related (same subject or scope): check whether \($id) contradicts or repeats any of these.",
+           (.[] | "  \(.id): \(.text | redact($envtext))"),
+           "If \($id) replaces one, run: nsit supersede \($id) <id> (a FILE:LINE is then taken out of its file).",
+           "If \($id) only repeats one, run: nsit forget \($id). If none conflicts, there is nothing to do."
+         end' "$store"
   elif [ "$(jq -r 'has("similar")' <<<"$result")" = "true" ]; then
     nsit_jq -r --rawfile envtext <(nsit_env_text "$root") 'include "redact";
            "Not saved: this looks like a rule that already exists, or its opposite.",
            (.similar[] | "  \(.id) (\(.score * 100 | floor)% similar): \(.text | redact($envtext))"),
            "If the new rule replaces or contradicts it, run the same command again with --supersedes \(.similar[0].id)"
-             + (if (.similar[0].id | startswith("R")) then "." else " (that line is taken out of CLAUDE.md and the new rule takes its place)." end),
+             + (if (.similar[0].id | test("^R[0-9]+$")) then "." else " (that line is taken out of \(.similar[0].id | sub(":[0-9]+$"; "")) and the new rule takes its place)." end),
            "If it really is a different rule, add --force."' <<<"$result"
     exit 3
   else
@@ -247,6 +278,32 @@ cmd_forget() {
   nsit_jq -r --arg id "$id" '.rules[] | select(.id == $id) | "Forgot \(.id): \(.text)\nIt is no longer in CLAUDE.md or .claude/rules; .claude/nsit/rules.json keeps it as retired, for the record."' "$store"
 }
 
+# After a save: the new rule replaces older rules or hand-written lines it contradicts or repeats.
+cmd_supersede() {
+  local root store new olds='[]' mdjson replaced='[]' result a
+  [ $# -ge 2 ] || die "usage: nsit supersede <new id> <old id or FILE:LINE>..."
+  new="$1"; shift
+  for a in "$@"; do olds="$(push "$olds" "$a")"; done
+  root="$(nsit_root_from_cli)"; store="$(nsit_store "$root")"
+  [ -f "$store" ] || die "no rules remembered yet"
+  if jq -e 'any(.[]; test(":[0-9]+$"))' <<<"$olds" >/dev/null; then
+    mdjson="$(nsit_md_json "$root")"
+    replaced="$(resolve_md_refs "$mdjson" "$(jq -c '[.[] | select(test(":[0-9]+$"))]' <<<"$olds")")" || exit 2
+    olds="$(jq -c '[.[] | select(test(":[0-9]+$") | not)]' <<<"$olds")"
+  fi
+  nsit_lock "$root"
+  result="$(nsit_jq -c --arg n "$new" --argjson o "$olds" --argjson l "$replaced" --arg now "$(nsit_now_iso)" \
+    'include "store"; supersede_rule($n; $o; $l; $now)' "$store")" || die "could not update the rules"
+  [ "$(jq -r '.ok' <<<"$result")" = "true" ] || die "$(jq -r '.error' <<<"$result")"
+  jq '.store' <<<"$result" | nsit_store_write "$root" || die "could not write $store"
+  [ "$replaced" = "[]" ] || remove_md_lines "$root" "$replaced"
+  nsit_render "$root"
+  nsit_jq -r --arg n "$new" --argjson o "$olds" --argjson l "$replaced" --rawfile envtext <(nsit_env_text "$root") \
+    'include "redact";
+     (.rules[] | select(.id | IN($o[])) | "\(.id) is replaced by \($n) (no longer used): \(.text)"),
+     ($l[] | "Took line \(.line) out of \(.file) (\($n) takes its place): \"\(.text | redact($envtext))\"")' "$store"
+}
+
 cmd_check() {
   local root notes
   root="$(nsit_root_from_cli)"
@@ -265,7 +322,7 @@ cmd_tidy() {
     | [$s.rules[] | select(.status == "active" and .stale)] as $st
     | if ($p | length) == 0 and ($st | length) == 0 then "Nothing to tidy: no look-alike or stale rules."
       else
-        ( (if ($p | length) > 0 then "Look-alike rules (merge each pair into one rule with --supersedes):" else empty end),
+        ( (if ($p | length) > 0 then "Look-alike rules (merge each pair: save one rule with --supersedes, or run nsit supersede <keep> <drop>):" else empty end),
           ($p[] | . as $x
             | "  \($x.a) and \($x.b) (\($x.score * 100 | floor)% alike)",
               ($s.rules[] | select(.id == $x.a or .id == $x.b) | "    \(.id): \(.text)")),
@@ -308,6 +365,7 @@ case "${1:-}" in
   list|ls) shift; cmd_list "$@" ;;
   show|why) shift; cmd_show "$@" ;;
   forget|rm) shift; cmd_forget "$@" ;;
+  supersede|replace) shift; cmd_supersede "$@" ;;
   check) shift; cmd_check "$@" ;;
   tidy) shift; cmd_tidy "$@" ;;
   move|mv) shift; cmd_move "$@" ;;

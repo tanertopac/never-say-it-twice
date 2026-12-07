@@ -5,7 +5,7 @@ disable-model-invocation: true
 ---
 
 1. Run `nsit check`, then `nsit tidy`, and show the user both outputs.
-2. For each pair of look-alike rules, propose one merged wording. When the user agrees, save it once with the remember skill, passing `--supersedes` for every rule it replaces.
+2. For each pair of look-alike rules, propose one merged wording. When the user agrees, save it once with the remember skill, passing `--supersedes` for every rule it replaces. Or, if one of the pair already says it right, keep it with `nsit supersede <keep> <drop>`.
 3. For each stale rule, ask whether to update it (save a corrected rule with `--supersedes <id>`) or drop it (`nsit forget <id>`).
 4. For each stale CLAUDE.md line `nsit check` reports, propose the corrected line and change it only if the user agrees.
 

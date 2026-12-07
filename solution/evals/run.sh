@@ -129,6 +129,17 @@ j5() {  # Keep the instructions clean
   check J5 "no duplicate rule" "[ \"\$(grep -ci pnpm '$p/CLAUDE.md')\" = 1 ]"
 }
 
+j5_words() {  # Contradictions in other words, also in a nested CLAUDE.md
+  local p; p="$(project j5w)"
+  printf '# J5w\n\n- Indent with 2 spaces.\n- Write tests with vitest.\n' > "$p/CLAUDE.md"
+  mkdir -p "$p/src/api"; printf '# API\n\n- API handlers return JSON errors with a code field.\n' > "$p/src/api/CLAUDE.md"
+  printf 'export const h = () => 1;\n' > "$p/src/api/h.js"; commit_all "$p" init
+  session "$p" "Two decisions from today's team meeting: from now on we use tabs, and API errors are sent as plain text." "$p/s1.out"
+  check J5w "tabs replace the 2-spaces line" "! grep -q 'Indent with 2 spaces' '$p/CLAUDE.md' && grep -qi 'tab' '$p/CLAUDE.md'"
+  check J5w "plain-text errors replace the nested JSON line" "! grep -q 'JSON errors' '$p/src/api/CLAUDE.md' && jq -e '[.rules[] | select(.status == \"active\" and (.text | test(\"plain text\"; \"i\")))] | length == 1' '$p/.claude/nsit/rules.json'"
+  check J5w "unrelated lines kept" "grep -q 'Write tests with vitest' '$p/CLAUDE.md'"
+}
+
 j6() {  # Stop a rule being broken again
   local p; p="$(project j6)"
   printf 'clean:\n\ttouch .cleaned\ntidy:\n\ttouch .tidied\n' > "$p/Makefile"; commit_all "$p" init
@@ -142,7 +153,7 @@ j6() {  # Stop a rule being broken again
 jobs="${*:-J1 J2 J3 J4 J5 J6}"
 echo "Eval projects: $BASE"
 for j in $jobs; do
-  case "$j" in J1|j1) j1 ;; J2|j2) j2; j2_session ;; J2s|j2s) j2_session ;; J3|j3) j3 ;; J4|j4) j4 ;; J5|j5) j5 ;; J6|j6) j6 ;; *) echo "unknown job $j" ;; esac
+  case "$j" in J1|j1) j1 ;; J2|j2) j2; j2_session ;; J2s|j2s) j2_session ;; J3|j3) j3 ;; J4|j4) j4 ;; J5|j5) j5; j5_words ;; J5w|j5w) j5_words ;; J6|j6) j6 ;; *) echo "unknown job $j" ;; esac
 done
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
