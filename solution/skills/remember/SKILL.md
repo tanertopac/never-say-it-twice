@@ -104,6 +104,8 @@ Rules follow folders and files that move: after an `mv` or `git mv`, and at sess
 
 At session start you may be told a rule ended, a rule may be stale (a file or script it depends on is gone), or a CLAUDE.md line points at something that no longer exists. Tell the user in a line. For a stale rule, ask whether to update it (`--supersedes`) or forget it. For a stale CLAUDE.md line, offer to correct it, and change it only if they agree. `nsit tidy` lists look-alike rules to merge.
 
+A rule that never matters is handled at session start too. A rule the plugin learned itself is retired on its own: tell the user in one line, with `nsit restore <id>` to bring it back. For a rule a person stated, ask once whether to retire it (`nsit forget <id> --reason "never mattered"`) or keep it (`nsit keep <id>`), and change nothing without their answer.
+
 ## 6. Tell the user
 
 Show the announcement `nsit` prints as it is, as its own short block. For example:
@@ -114,4 +116,4 @@ Show the announcement `nsit` prints as it is, as its own short block. For exampl
 
 Then carry on with what the user asked for.
 
-Other commands: `nsit list` (active rules), `nsit show R7` (who, when, why, history), `nsit tidy` (look-alike and stale rules), `nsit check` (end rules whose condition is met now), `nsit --help`.
+Other commands: `nsit list` (active rules), `nsit show R7` (who, when, why, history), `nsit tidy` (look-alike, stale and unused rules), `nsit restore R7`, `nsit keep R7`, `nsit check` (end rules whose condition is met now), `nsit --help`.

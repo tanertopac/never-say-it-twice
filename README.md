@@ -50,7 +50,7 @@ Claude also has an `nsit` command on its PATH while the plugin is on (`nsit --he
 | `.claude/nsit/rules.json` | All rules, with their history: the source of truth | Yes: it's the team's memory |
 | `CLAUDE.md` | A block between `<!-- nsit:begin -->` and `<!-- nsit:end -->` with the project-wide rules and learned lessons. The rest of the file is yours: the plugin only changes it to take out a line a new rule replaces, when Claude runs `nsit add --supersedes CLAUDE.md:<line>` or `nsit supersede R7 CLAUDE.md:<line>`. The same goes for nested CLAUDE.md files, CLAUDE.local.md and your own `.claude/rules/*.md`. If there is no CLAUDE.md, one is created only when there is a project-wide rule. | Yes |
 | `.claude/rules/nsit/R7-*.md` | One file per folder-scoped rule, with `paths:` frontmatter, so Claude Code loads it on its own too | Yes |
-| `.claude/nsit/local/` | Per-machine state: how often each rule was broken, failed commands (with secrets removed), what each session has been shown, when each session was last seen, and that the first look was done | No: a `.gitignore` there keeps it out |
+| `.claude/nsit/local/` | Per-machine state: how often each rule was broken, failed commands (with secrets removed), what each session has been shown, when each session was last seen, when each rule last mattered, and that the first look was done | No: a `.gitignore` there keeps it out |
 
 Nothing is written outside the project. When Claude Code starts, the plugin adds two lines to its own session environment file. `NSIT_PROJECT_DIR` lets `nsit` find the project from any folder, and `NSIT_SESSION_ID` ties session-only rules to the session.
 
@@ -112,6 +112,28 @@ A failure that a pipe hides (`make test 2>&1 | tail`, which exits 0) is still ca
 
 To try it: `solution/evals/run.sh J4a`.
 
+### 3. Instructions that never matter are retired
+
+A rule that never comes up is clutter. The plugin records, on each machine (`.claude/nsit/local/usage.json`), when each rule last mattered:
+
+| Kind of rule | It mattered when… |
+|---|---|
+| Blocked or reminded | it fired |
+| Scoped to paths | it was shown for a file |
+| Task rule | its task came up |
+| Moment rule | its command ran |
+| Learned from failures | its command ran, or the rule stopped it |
+
+A rule counts as unused when it hasn't mattered in 20 sessions **and** 30 days. Then:
+- **A rule the plugin learned itself is retired on its own.** The developer is told at once, with `nsit restore R7` to bring it back.
+- **A rule a person stated is only suggested.** Claude asks once whether to retire it (`nsit forget R3`) or keep it (`nsit keep R3`, which starts the clock again). It isn't asked again until another 20 sessions pass.
+
+Plain project-wide rules with no scope, command or block are never judged by use, because there's no reliable signal for when they matter. `nsit tidy` lists the unused rules too.
+
+Retired rules stay in `rules.json` with their reason, so a teammate sees the change in review and can restore it.
+
+To try it: `solution/evals/run.sh J5u`.
+
 ## How it works
 
 ```
@@ -143,9 +165,41 @@ solution/evals/run.sh J4        # one job
 
 ## Limits
 
+**Matching**
 - Rule matching is deterministic: commands and paths by pattern, tasks by keyword, look-alikes by shared words. Related rules are found by shared word stems or shared paths, and Claude judges whether they conflict. Two rules with no word in common ("Use yarn" against "Use pnpm, not npm") are left to Claude's own reading of the rules it was shown. `/never-say-it-twice:tidy` is the backstop.
+- Decisions are noticed by cue phrases ("from now on", "always", "we use…") and by Claude following the skill. A decision stated in other words is saved only if Claude recognises it.
+- A task rule is shown when your message names the task word ("release"). A task described in other words doesn't trigger it.
+
+**Enforcement**
 - Only rules that name a command or files can be blocked. Other rules are reminders.
+- Commands are matched as Claude types them, after common wrappers are removed (`sudo`, `env`, `bash -c`, `npx`). A blocked command run inside a script, a Makefile target or an alias isn't seen. File writes through Bash are caught for the usual forms (redirects, `sed -i`, `mv`, `cp`, `rm`, `tee`), not for every program that can write a file.
+- Escalation ("remind first, then block") counts slips on each machine, so a teammate starts with a reminder.
+
+**End conditions and moves**
 - End conditions that need a hosting service (like "PR merged") are read from git history, so they show up once the merge is fetched.
+- `branch_merged` recognises merge commits, fast-forwards and rebase merges. It also recognises squash merges, by a commit with the branch's whole diff, or by a commit message that lists the branch's commit titles (GitHub's squash body). Only titles of 15 or more characters and 3 or more words count, so "wip" never matches. To see a squash merge, the branch must still exist where the check runs, locally or as `origin/…`. If it was deleted before the check could see the merge, add `branch_deleted` as a second condition.
+- Rules follow a folder that moved as a whole. If its files went to several places, or were changed in the same uncommitted move, the plugin doesn't guess: the rule is flagged as stale and Claude asks you.
+- "For this session only" rules end when the session is cleared, or after 7 days without it being seen on this machine.
+
+**Learning from failures**
+- Only Bash commands are watched. A failure hidden by `cmd; echo $?` isn't seen. One hidden by a pipe into `tail`, `grep` and so on is seen only when the output says it failed (`Error:`, `npm ERR!`, `FAIL`, `make: ***`, a traceback).
+- A lesson is drawn from what ran between the failure and the success. When the real fix was a code edit, or took more than 3 steps, it is only drafted for Claude, not saved. A saved lesson can still include a step that wasn't needed. It is marked as a guess and announced with its undo.
+- Failure counts are per machine: "failed twice" means twice on this machine.
+
+**Retiring unused rules**
+- Use is counted per machine, so a rule one developer never needs may still matter to a teammate. Only rules the plugin learned retire on their own; they stay in `rules.json` and `nsit restore` brings them back.
+- Plain project-wide rules (no scope, command or block) give no signal of when they matter, so they're never judged by use.
+
+**First look at CLAUDE.md**
+- Stale references are found for paths whose top folder exists, `npm run` scripts in package.json, `make` targets and `@imports`. Scripts of other task runners aren't checked.
+- Who wrote a line and when comes from `git blame`, so it needs git and committed lines.
+- It reads up to 50 instruction files. Only the root CLAUDE.md (or `.claude/CLAUDE.md`) gets the managed block.
+
+**Secrets**
+- Redaction is pattern-based: `.env*` values (up to 3 folders deep), known token formats, credentials in URLs and headers, and long random-looking strings. A secret in an unusual format, short and not in a `.env` file, could get through. The skill tells Claude to describe secrets instead of writing them.
+
+**Platform**
+- Needs bash and jq, so on Windows it runs only through WSL or Git Bash. That hasn't been tested.
 
 ## License
 

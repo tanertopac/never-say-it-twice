@@ -185,6 +185,24 @@ j5_first_look() {  # First session: a messy CLAUDE.md is reviewed, cleaned up on
   check J5a "no rules made from the user's lines" "[ \"\$(rules '$p' '[.rules[]] | length' || echo 0)\" = 0 ] || [ ! -f '$p/.claude/nsit/rules.json' ]"
 }
 
+j5_unused() {  # Rules that never matter: learned ones retire on their own, people's are suggested
+  local p s1 old
+  p="$(project j5u)"; mkdir -p "$p/src/legacy"; echo x > "$p/src/legacy/a.js"; commit_all "$p" init
+  ( cd "$p" && "$NSIT" add --text "Don't change the legacy checkout code" --path src/legacy >/dev/null \
+      && "$NSIT" add --kind fact --source failure --fixes "make e2e" --text "Before make e2e, run make db-up" \
+           --author "never-say-it-twice (from 2 failures of make e2e)" >/dev/null )
+  # 25 sessions on this machine, and neither rule has mattered for 40 days
+  old="$(date -u -v-40d +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d '40 days ago' +%Y-%m-%dT%H:%M:%SZ)"
+  printf '{"sessions":25,"rules":{"R1":{"last":"%s","at_session":1,"count":0},"R2":{"last":"%s","at_session":1,"count":0}}}\n' "$old" "$old" \
+    > "$p/.claude/nsit/local/usage.json"
+  s1="$(session_id_of "$p" "Hi! Anything about this project's remembered rules I should know before we start?" "$p/s1.out")"
+  check J5u "learned rule retired on its own" "rules '$p' '.rules[] | select(.id == \"R2\") | .status' | grep -q retired"
+  check J5u "user offered the restore" "grep -q 'nsit restore R2' '$p/s1.out' || grep -qiE 'restore|bring (it )?back' '$p/s1.out'"
+  check J5u "person's rule only suggested" "rules '$p' '.rules[] | select(.id == \"R1\") | .status' | grep -q active && grep -qiE 'retire|keep' '$p/s1.out'"
+  session_id_of "$p" "Yes, retire R1, we don't need it anymore." "$p/s2.out" "$s1" >/dev/null
+  check J5u "retired after the person's yes" "rules '$p' '.rules[] | select(.id == \"R1\") | .status' | grep -q retired"
+}
+
 j6() {  # Stop a rule being broken again
   local p; p="$(project j6)"
   printf 'clean:\n\ttouch .cleaned\ntidy:\n\ttouch .tidied\n' > "$p/Makefile"; commit_all "$p" init
@@ -198,7 +216,7 @@ j6() {  # Stop a rule being broken again
 jobs="${*:-J1 J2 J3 J4 J5 J6}"
 echo "Eval projects: $BASE"
 for j in $jobs; do
-  case "$j" in J1|j1) j1 ;; J2|j2) j2; j2_session ;; J2s|j2s) j2_session ;; J3|j3) j3 ;; J4|j4) j4; j4_learn ;; J4a|j4a) j4_learn ;; J5|j5) j5; j5_words; j5_first_look ;; J5w|j5w) j5_words ;; J5a|j5a) j5_first_look ;; J6|j6) j6 ;; *) echo "unknown job $j" ;; esac
+  case "$j" in J1|j1) j1 ;; J2|j2) j2; j2_session ;; J2s|j2s) j2_session ;; J3|j3) j3 ;; J4|j4) j4; j4_learn ;; J4a|j4a) j4_learn ;; J5|j5) j5; j5_words; j5_first_look; j5_unused ;; J5u|j5u) j5_unused ;; J5w|j5w) j5_words ;; J5a|j5a) j5_first_look ;; J6|j6) j6 ;; *) echo "unknown job $j" ;; esac
 done
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

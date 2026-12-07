@@ -27,6 +27,8 @@ def notes_text:
            elif .kind == "make" then "make \(.token), which the Makefile no longer has"
            elif .kind == "import" then "an import of \(.token), which doesn't exist"
            else "\(.token), which no longer exists" end) + "."),
+    (.retired[]? | "- \(.id) was retired on its own: \(.text | sub("[.]+$"; "")). It was learned from failures and never mattered since: its command hasn't run in \(.sessions) sessions over \(.days) days here. To bring it back: nsit restore \(.id)"),
+    (.unused[]? | "- \(.id) hasn't mattered in \(.sessions) sessions over \(.days) days here (it never fired and was never shown): \(.text | sub("[.]+$"; ""))."),
     (.first_look | select(. != null and .count > 0)
       | "- First look at this project's hand-written instructions (CLAUDE.md, .claude/rules): "
         + ([ (if .lookalike > 0 then "\(.lookalike) look-alike pair(s)" else empty end),
@@ -41,6 +43,8 @@ def _notes_advice($n):
     (if (($n.ended // []) | length) > 0 then "Tell the user in one line which rules ended and why." else empty end),
     (if (($n.stale // []) | length) > 0 then "For a stale rule, ask the user whether to update it (save the corrected rule with --supersedes <id>) or forget it (nsit forget <id>)." else empty end),
     (if (($n.failures // []) | length) > 0 then "For a command that keeps failing, find out how this project runs it before using it, and save that as a fact (nsit add --kind fact --source failure --fixes \"<command>\" ...)." else empty end),
+    (if (($n.retired // []) | length) > 0 then "Tell the user in one line which learned rule was retired and that `nsit restore <id>` brings it back if it is still needed." else empty end),
+    (if (($n.unused // []) | length) > 0 then "For a rule that hasn't mattered in a long time, ask the user once whether to retire it (nsit forget <id> --reason \"never mattered\") or keep it (nsit keep <id>). Don't retire it without their yes." else empty end),
     (if (($n.first_look.count // 0) > 0) then "This is the first session with never-say-it-twice in this project. Tell the user in one or two lines what the first look found, and offer to clean up their instruction files. If they agree, follow the never-say-it-twice audit skill (`nsit audit` lists the findings): fix the clear problems right away, and ask only about real choices. Change nothing in those files unless the user agrees, and don't turn their lines into remembered rules."
      elif (($n.docs // []) | length) > 0 then "For a stale CLAUDE.md line, point it out and offer to correct or remove that line; change it only if the user agrees." else empty end) ]
   | join(" ");
@@ -78,6 +82,8 @@ def session_start_output($s; $root; $cli; $notes):
         (($notes.ended // [])[] | "\(.id) ended (\(.why))"),
         (if (($notes.stale // []) | length) > 0 then "may be stale: " + ([$notes.stale[].id] | join(", ")) else empty end),
         (if (($notes.docs // []) | length) > 0 then "\($notes.docs | length) CLAUDE.md line(s) may be stale" else empty end),
+        (($notes.retired // [])[] | "\(.id) retired (never mattered in \(.sessions) sessions), nsit restore \(.id) brings it back"),
+        (if (($notes.unused // []) | length) > 0 then "unused for a long time: " + ([$notes.unused[].id] | join(", ")) else empty end),
         (if (($notes.first_look.count // 0) > 0) then "first look at your CLAUDE.md: \($notes.first_look.count) possible issue(s), run /never-say-it-twice:audit to review" else empty end),
         (if (($notes.failures // []) | length) > 0 then "\($notes.failures | length) command(s) keep failing" else empty end) ] as $m
       | if ($m | length) > 0 then {systemMessage: ("never-say-it-twice: " + ($m | join(" · ")))} else {} end );
@@ -330,8 +336,13 @@ def pre_tool_use($s; $v; $ctx; $root; $f):
   | ([ (if $heads != null then "never-say-it-twice: " + $heads.text else empty end),
        (if ($moments | length) > 0 then "Project rules for this command (never-say-it-twice):\n" + ([$moments[] | rule_line] | join("\n")) else empty end),
        (if ($scoped | length) > 0 then "Project rules for " + ([$touched[] | select(. as $p | any($scoped[].scope.paths[]; . as $g | $p | _in_scope($g)))] | join(", ")) + " (never-say-it-twice):\n" + ([$scoped[] | rule_line] | join("\n")) else empty end) ]) as $ctx_text
+  # rules that mattered in this call (for retiring the ones that never do)
+  | [ $hit_ids[], $scoped[].id, $moments[].id, $guards[].id,
+      ($s.rules[]? | select(.status == "active" and $tool == "Bash" and (.source.failed_command // null) != null)
+        | select(.source.failed_command as $fc | any($line_sigs[]; . == $fc)) | .id) ] as $used
   | {
       hits: $hit_ids,
+      used: ($used | unique),
       shown: ((if ($deny | length) > 0 then [] else [$scoped[].id] + (if $heads != null then ["F:" + $heads.sig] else [] end) end)
              + [$guards[] | "N:" + .id]),
       out: (

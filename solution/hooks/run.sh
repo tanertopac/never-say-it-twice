@@ -37,6 +37,15 @@ session_start() {
   if [ -f "$store" ]; then
     nsit_lock "$root"
     notes="$(nsit_check "$root" "$source")"
+    # rules that never matter: learned ones retire, people's are suggested
+    local fresh=false unused
+    case "$source" in startup|clear) fresh=true ;; esac
+    nsit_usage_start "$root" "$fresh"
+    if [ "$fresh" = true ]; then
+      unused="$(nsit_retire_unused "$root")"
+      [ -n "$notes" ] || notes='{}'
+      [ -n "$unused" ] && notes="$(jq -c --argjson u "$unused" '. + $u' <<<"$notes" 2>/dev/null || printf '%s' "$notes")"
+    fi
     nsit_render "$root"
     nsit_unlock
   else
@@ -107,6 +116,7 @@ user_prompt_submit() {
     --slurpfile c <(cat "$ctx" 2>/dev/null || echo '{}') \
     'include "hooks"; prompt_rules($s[0]; $c[0])' 2>/dev/null)" || return 0
   mark_shown "$result"
+  [ -f "$store" ] && nsit_usage_mark "$root" "$(jq -c '[.shown[]? | select(startswith("R"))]' <<<"$result")"
   jq -c '.out // empty' <<<"$result"
 }
 
@@ -134,6 +144,7 @@ pre_tool_use() {
     --arg root "$root" \
     'include "hooks"; pre_tool_use($s[0]; $v[0]; $c[0]; $root; $f[0])' 2>/dev/null)" || return 0
   mark_shown "$result"
+  nsit_usage_mark "$root" "$(jq -c '.used // []' <<<"$result")"
   hits="$(jq -r '.hits | join(" ")' <<<"$result")"
   if [ -n "$hits" ]; then
     mkdir -p "$root/.claude/nsit/local"

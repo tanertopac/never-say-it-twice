@@ -72,6 +72,28 @@ nsit_anchor_exists() {
   find "$NSIT_ROOT/$p" -type f -print 2>/dev/null | head -n 1 | grep -q .
 }
 
+# Was branch tip $1 squash-merged into $2? Looks only at commits the target got after the rule was made
+# (after $3, the target's tip then, or since date $4): one whose diff is the branch's whole diff (patch-id),
+# or whose message has the title of one of the branch's commits (15+ characters, 3+ words), alone or as
+# "* title" (GitHub's squash body).
+nsit_squash_merged() {
+  local tip="$1" iref="$2" into_at="$3" created="$4" base range pid titles
+  base="$(nsit_git merge-base "$tip" "$iref")" || return 1
+  [ "$base" != "$tip" ] || return 1
+  if [ -n "$into_at" ] && nsit_git cat-file -e "$into_at^{commit}" 2>/dev/null; then range=("$into_at..$iref")
+  else range=("$iref" "--since=$created"); fi
+  pid="$(nsit_git diff "$base" "$tip" | nsit_git patch-id --stable | cut -d' ' -f1)"
+  if [ -n "$pid" ] && nsit_git log -p --no-merges --max-count=300 --format='commit %H' "${range[@]}" |
+       nsit_git patch-id --stable | cut -d' ' -f1 | grep -qx "$pid"; then
+    return 0
+  fi
+  # titles short enough to be generic ("wip", "fix tests") could match anything: only distinctive ones
+  titles="$(nsit_git log --format='%s' "$base..$tip" | sed -E 's/[[:space:]]+$//' | awk 'length >= 15 && NF >= 3' | head -n 50)"
+  [ -n "$titles" ] || return 1
+  nsit_git log --no-merges --max-count=300 --format='%B' "${range[@]}" |
+    sed -E 's/^[[:space:]]*[*-][[:space:]]+//; s/[[:space:]]+$//' | grep -Fxq -f <(printf '%s\n' "$titles")
+}
+
 # Is one leaf condition met now? Exit 0 for yes. For anchors, "met" means the anchor is missing.
 nsit_eval_leaf() {
   local source="$1" type="$2" value="$3" into="$4" into_at="$5" file="$6" name="$7" pattern="$8" created="$9"
@@ -102,11 +124,15 @@ nsit_eval_leaf() {
       # or the branch's tip is now in the target, with work the target didn't have when the rule was made
       ref="$(nsit_branch_ref "$value")" || return 1
       tip="$(nsit_git rev-parse "$ref")" || return 1
-      nsit_git merge-base --is-ancestor "$tip" "$iref" || return 1
-      if [ -n "$into_at" ] && nsit_git cat-file -e "$into_at^{commit}"; then
-        ! nsit_git merge-base --is-ancestor "$tip" "$into_at"
+      if nsit_git merge-base --is-ancestor "$tip" "$iref"; then
+        if [ -n "$into_at" ] && nsit_git cat-file -e "$into_at^{commit}"; then
+          ! nsit_git merge-base --is-ancestor "$tip" "$into_at"
+        else
+          return 0
+        fi
       else
-        return 0
+        # squash merge: the branch's commits aren't in the target, but its work is
+        nsit_squash_merged "$tip" "$iref" "$into_at" "$created"
       fi ;;
     pr_merged)
       iref="$(nsit_branch_ref "$(nsit_default_branch)")" || iref=HEAD
@@ -333,4 +359,54 @@ nsit_audit_json() {
     --rawfile envtext <(nsit_env_text "$root") \
     --slurpfile blame <(if [ ${#files[@]} -gt 0 ]; then nsit_blame_json "${files[@]}"; else echo '{}'; fi) \
     'include "audit"; audit($md[0]; $docs; $dirs; $envtext) + {blame: $blame[0]}'
+}
+
+# Rules that never matter (lib/usage.jq). Thresholds: sessions and days without mattering, on this machine.
+NSIT_UNUSED_SESSIONS="${NSIT_UNUSED_SESSIONS:-20}"
+NSIT_UNUSED_DAYS="${NSIT_UNUSED_DAYS:-30}"
+nsit_usage_file() { printf '%s\n' "$1/.claude/nsit/local/usage.json"; }
+
+# Session start: count a new session (true/false) and start the clock for rules not seen here yet.
+# Caller holds the lock.
+nsit_usage_start() {
+  local root="$1" f
+  f="$(nsit_usage_file "$root")"
+  mkdir -p "$root/.claude/nsit/local"
+  (cat "$f" 2>/dev/null || echo '{}') |
+    nsit_jq --slurpfile s "$(nsit_store "$root")" --arg now "$(nsit_now_iso)" --argjson new "$2" \
+      'include "usage"; usage_start($s[0]; $now; $new)' | nsit_json_write "$root" "$f"
+}
+
+# These rules mattered now (ids as JSON). Takes the lock.
+nsit_usage_mark() {
+  local root="$1" f
+  [ -n "$2" ] && [ "$2" != "[]" ] || return 0
+  f="$(nsit_usage_file "$root")"
+  mkdir -p "$root/.claude/nsit/local"
+  nsit_lock "$root"
+  (cat "$f" 2>/dev/null || echo '{}') |
+    nsit_jq --argjson ids "$2" --arg now "$(nsit_now_iso)" 'include "usage"; usage_mark($ids; $now)' | nsit_json_write "$root" "$f"
+  nsit_unlock
+}
+
+# Learned rules that never matter are retired; people's rules are suggested (once per $NSIT_UNUSED_SESSIONS
+# sessions). Caller holds the lock and renders. stdout: {retired: [...], unused: [...]}
+nsit_retire_unused() {
+  local root="$1" f store found retire ids why
+  f="$(nsit_usage_file "$root")"; store="$(nsit_store "$root")"
+  [ -f "$f" ] && [ -f "$store" ] || { echo '{"retired":[],"unused":[]}'; return 0; }
+  found="$(nsit_jq -c --slurpfile u "$f" --argjson now "$(nsit_now_epoch)" \
+    --argjson ms "$NSIT_UNUSED_SESSIONS" --argjson md "$NSIT_UNUSED_DAYS" \
+    'include "usage"; unused_rules($u[0]; $now; $ms; $md)' "$store")" || { echo '{"retired":[],"unused":[]}'; return 0; }
+  retire="$(jq -c '[.[] | select(.learned)]' <<<"$found")"
+  if [ "$retire" != "[]" ]; then
+    ids="$(jq -c '[.[].id]' <<<"$retire")"
+    why="$(jq -r '.[0] | "never mattered: its command hasn\u0027t run in \(.sessions) sessions over \(.days) days on this machine"' <<<"$retire")"
+    nsit_jq --argjson ids "$ids" --arg why "$why" --arg now "$(nsit_now_iso)" \
+      'include "usage"; retire_unused($ids; $why; $now)' "$store" | nsit_store_write "$root"
+  fi
+  # remember which people's rules were suggested, so the question waits another round
+  jq --argjson ids "$(jq -c '[.[] | select(.suggest) | .id]' <<<"$found")" \
+    '.sessions as $n | .rules = (reduce $ids[] as $id ((.rules // {}); .[$id].suggested_at = $n))' "$f" | nsit_json_write "$root" "$f"
+  jq -c '{retired: [.[] | select(.learned)], unused: [.[] | select(.suggest)]}' <<<"$found"
 }

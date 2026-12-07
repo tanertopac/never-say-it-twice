@@ -13,7 +13,9 @@ nsit: remembered project rules (never-say-it-twice)
   nsit forget <id> [--reason "..."]   stop using a rule (kept in the store as retired)
   nsit supersede <new> <old>...       rule <new> replaces rules or hand-written lines (FILE:LINE, taken out
                                       of their file) that it contradicts or repeats
-  nsit tidy                           look-alike rules to merge, and stale ones
+  nsit restore <id>                   bring back a retired rule
+  nsit keep <id>                      keep a rule that hasn't mattered in a while (its clock starts over)
+  nsit tidy                           look-alike, stale and unused rules
   nsit audit [--json]                 check the hand-written CLAUDE.md and .claude/rules files: look-alike
                                       lines, possible contradictions, stale references, secrets (reads only)
   nsit move <old> <new>               rules that point at a moved folder or file follow it (done on its own
@@ -326,6 +328,40 @@ cmd_audit() {
   nsit_jq -r --rawfile envtext <(nsit_env_text "$root") 'include "audit"; audit_text(.blame; $envtext)' <<<"$res"
 }
 
+# Bring back a retired rule (forgotten, or retired because it never mattered).
+cmd_restore() {
+  local root store id="${1:-}" result
+  [ -n "$id" ] || die "usage: nsit restore <id>"
+  root="$(nsit_root_from_cli)"; store="$(nsit_store "$root")"
+  [ -f "$store" ] || die "no rules remembered yet"
+  nsit_lock "$root"
+  result="$(nsit_jq -c --arg id "$id" --arg now "$(nsit_now_iso)" 'include "usage"; restore_rule($id; $now)' "$store")" || die "could not read $store"
+  [ "$(jq -r '.ok' <<<"$result")" = "true" ] || die "$(jq -r '.error' <<<"$result")"
+  jq '.store' <<<"$result" | nsit_store_write "$root" || die "could not write $store"
+  usage_keep_local "$root" "$id"
+  nsit_render "$root"
+  nsit_jq -r --arg id "$id" 'include "render"; .rules[] | select(.id == $id) | "Restored \(.id): \(.text)\nIt is active again, and its clock for \"never matters\" starts over."' "$store"
+}
+
+# A rule that hasn't mattered in a while is still wanted: start its clock again (on this machine).
+cmd_keep() {
+  local root store id="${1:-}"
+  [ -n "$id" ] || die "usage: nsit keep <id>"
+  root="$(nsit_root_from_cli)"; store="$(nsit_store "$root")"
+  [ -f "$store" ] || die "no rules remembered yet"
+  jq -e --arg id "$id" 'any(.rules[]; .id == $id and .status == "active")' "$store" >/dev/null || die "no active rule $id (see: nsit list)"
+  nsit_lock "$root"
+  usage_keep_local "$root" "$id"
+  echo "Keeping $id. It won't be suggested for retiring until it goes another $NSIT_UNUSED_SESSIONS sessions and $NSIT_UNUSED_DAYS days without mattering."
+}
+
+usage_keep_local() {
+  local f; f="$(nsit_usage_file "$1")"
+  mkdir -p "$1/.claude/nsit/local"
+  (cat "$f" 2>/dev/null || echo '{}') | nsit_jq --arg id "$2" --arg now "$(nsit_now_iso)" 'include "usage"; usage_keep($id; $now)' |
+    nsit_json_write "$1" "$f"
+}
+
 cmd_check() {
   local root notes
   root="$(nsit_root_from_cli)"
@@ -336,20 +372,26 @@ cmd_check() {
 }
 
 cmd_tidy() {
-  local root store
+  local root store uf
   root="$(nsit_root_from_cli)"; store="$(nsit_store "$root")"
   [ -f "$store" ] || { echo "No rules remembered yet."; return 0; }
-  nsit_jq -r 'include "store"; include "render";
+  uf="$(nsit_usage_file "$root")"
+  nsit_jq -r --slurpfile un <( (cat "$uf" 2>/dev/null || echo '{}') | nsit_jq -c --slurpfile s "$store" --argjson now "$(nsit_now_epoch)" \
+      --argjson ms "$NSIT_UNUSED_SESSIONS" --argjson md "$NSIT_UNUSED_DAYS" 'include "usage"; . as $u | $s[0] | unused_rules($u; $now; $ms; $md)' 2>/dev/null || echo '[]') \
+    'include "store"; include "render";
     . as $s | similar_pairs as $p
     | [$s.rules[] | select(.status == "active" and .stale)] as $st
-    | if ($p | length) == 0 and ($st | length) == 0 then "Nothing to tidy: no look-alike or stale rules."
+    | $un[0] as $un
+    | if ($p | length) == 0 and ($st | length) == 0 and ($un | length) == 0 then "Nothing to tidy: no look-alike, stale or unused rules."
       else
         ( (if ($p | length) > 0 then "Look-alike rules (merge each pair: save one rule with --supersedes, or run nsit supersede <keep> <drop>):" else empty end),
           ($p[] | . as $x
             | "  \($x.a) and \($x.b) (\($x.score * 100 | floor)% alike)",
               ($s.rules[] | select(.id == $x.a or .id == $x.b) | "    \(.id): \(.text)")),
           (if ($st | length) > 0 then "Possibly stale (something they depend on is gone):" else empty end),
-          ($st[] | "  \(.id): \(.text) (missing: \(.stale.missing | join(", ")))") )
+          ($st[] | "  \(.id): \(.text) (missing: \(.stale.missing | join(", ")))"),
+          (if ($un | length) > 0 then "Haven'"'"'t mattered in a long time (nsit forget <id> to retire, nsit keep <id> to keep):" else empty end),
+          ($un[] | "  \(.id): \(.text) (\(.sessions) sessions, \(.days) days)") )
       end' "$store"
 }
 
@@ -388,6 +430,8 @@ case "${1:-}" in
   show|why) shift; cmd_show "$@" ;;
   forget|rm) shift; cmd_forget "$@" ;;
   supersede|replace) shift; cmd_supersede "$@" ;;
+  restore) shift; cmd_restore "$@" ;;
+  keep) shift; cmd_keep "$@" ;;
   check) shift; cmd_check "$@" ;;
   tidy) shift; cmd_tidy "$@" ;;
   audit) shift; cmd_audit "$@" ;;
