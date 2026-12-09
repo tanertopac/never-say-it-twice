@@ -4,20 +4,48 @@ A Claude Code plugin that gives Claude a project memory. Say something once, in 
 
 My entry for the *Never say it twice* challenge.
 
+**Demo video:** [youtu.be/WnQ-DiLxyVk](https://youtu.be/WnQ-DiLxyVk)
+
 ## Install
 
 You need Claude Code, `bash`, `git` and [`jq`](https://jqlang.org) (1.6 or later) on macOS or Linux. Without jq the plugin stays out of the way and says so at session start.
 
-In Claude Code:
+**From GitHub, in Claude Code** (this repo is its own marketplace):
 
 ```
 /plugin marketplace add tanertopac/never-say-it-twice
 /plugin install never-say-it-twice@never-say-it-twice
 ```
 
-Or from a clone, for one session: `claude --plugin-dir /full/path/to/never-say-it-twice/solution`.
+Or the same from your shell:
 
-Restart Claude Code, then talk to it as usual.
+```sh
+claude plugin marketplace add tanertopac/never-say-it-twice
+claude plugin install never-say-it-twice@never-say-it-twice
+```
+
+Restart Claude Code, then talk to it as usual. Check that it's loaded with `/plugin` (it is listed as installed and enabled), or start a session: the plugin says "never-say-it-twice: …" at session start.
+
+**From a clone, for one session only** (nothing is installed):
+
+```sh
+git clone https://github.com/tanertopac/never-say-it-twice.git
+cd /path/to/your-project
+claude --plugin-dir /full/path/to/never-say-it-twice/solution
+```
+
+To try it with only this plugin and none of your own setup, the way the challenge runs it, use `./try-plugin /path/to/your-project` from the clone.
+
+**Update or remove:**
+
+```sh
+claude plugin marketplace update never-say-it-twice     # fetch the latest catalog
+claude plugin update never-say-it-twice@never-say-it-twice   # update to the latest version
+claude plugin disable never-say-it-twice                # turn it off, keep it installed
+claude plugin uninstall never-say-it-twice              # remove it
+```
+
+The plugin's own data stays in each project (see [What it writes, and where](#what-it-writes-and-where)). Removing the plugin doesn't delete it.
 
 ## What it does
 
